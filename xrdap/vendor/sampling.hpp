@@ -8,25 +8,35 @@
 
 #include <cstdint>
 
+#include "xrdap_port.hpp"
+
 // ===== Tick accounting 节拍账目 =====
 
 // 采样节拍的账目（docs/protocol.md 3.5）。节拍定时器是唯一的时钟：它的中断每个周期把
 // 节拍计数加上实际跨过的周期数。采样醒来时读计数 c，没读过的最新节拍就是 c；从上一次采到
 // 的节拍到 c 之间没采的节拍都算跳过。来不及时不补做。
-// 每帧之后定下一个要采的节拍：它晚于采完时的计数，并且从这一帧的节拍算起至少过了
-// “这一帧的占用 + 间隙”，间隙为 max(kMinGapUs, 周期/8, 占用/4)。所以两帧之间同一核上
-// 的别的任务至少有这段间隙（减去唤醒的延迟），约占这个核 1/5 以上的时间，与周期无关。
+// 每帧之后定下一个要采的节拍，有两种间隙策略（由 TickAccount::kDedicatedCore 选择）：
+//   - 共享核（kDedicatedCore == false）：从这一帧的节拍算起至少过了“这一帧的占用 + 间隙”，
+//     间隙为 max(kMinGapUs, 周期/8, 占用/4)（kMinGapUs = 15 µs），给同一核上别的任务留约
+//     1/5 以上时间；
+//   - 独占核（kDedicatedCore == true）：SWD/采样独占本核、USB/串口/TCP 协议任务在其他核上
+//     运行，零强制间隙（kMinGapUs = 0），只要求下一拍晚于采完时的计数（来不及时按跳拍略过，
+//     不补采）。
 // 中断只在计数到达下一个要采的节拍时唤醒执行上下文（TickWakes），所以它只为要采的节拍
 // 醒来，不会为跳过的节拍一拍拍空转。
 //
 // Sampling tick accounting (docs/protocol.md 3.5). The tick timer is the only clock: its
 // interrupt adds the number of elapsed periods to the tick count. When sampling wakes it
 // reads the count c, and the newest tick not yet read is c; every tick between the last
-// one sampled and c counts as skipped. Late ticks are not made up. After each frame the
-// next tick to sample is chosen: it is after the count when the frame ended, and at least
-// "this frame's busy time + gap" after this frame's tick, with gap = max(kMinGapUs,
-// period/8, busy/4). Other tasks on the same core therefore get at least that gap between
-// two frames (less the wake latency), about 1/5 of the core or more, whatever the period.
+// one sampled and c counts as skipped. Late ticks are not made up.
+// After each frame, the next tick to sample is chosen under one of two gap policies
+// (selected by TickAccount::kDedicatedCore):
+//   - Shared core (kDedicatedCore == false): at least "this frame's busy time + gap"
+//     after this frame's tick, with gap = max(kMinGapUs, period/8, busy/4) (kMinGapUs =
+//     15 us), leaving >= 1/5 of the core to other tasks on the same core;
+//   - Dedicated core (kDedicatedCore == true): sampling/SWD owns this core while USB,
+//     serial and TCP I/O run on another core; zero forced inter-frame gap (kMinGapUs =
+//     0), scheduling the immediate next tick unless overrun (skipped without catch-up).
 // The interrupt wakes the execution context only when the count reaches the next tick to
 // sample (TickWakes), so it wakes only for ticks it samples and does not spin through
 // skipped ones.
@@ -54,7 +64,13 @@ class TickAccount
  public:
   /// 两帧之间至少留给别的任务的时间 / Least time between two frames left to other
   /// tasks.
+#if defined(XRDAP_PORT_DEDICATED_SAMPLER_CORE) && XRDAP_PORT_DEDICATED_SAMPLER_CORE
+  static constexpr bool kDedicatedCore = true;
+  static constexpr uint32_t kMinGapUs = 0U;
+#else
+  static constexpr bool kDedicatedCore = false;
   static constexpr uint32_t kMinGapUs = 15U;
+#endif
 
   /// 醒来时的决定 / Decision on a wake.
   struct Step
@@ -90,21 +106,28 @@ class TickAccount
 
 // ===== Frame ring 帧缓冲 =====
 
-// 采样帧的环形缓冲。每帧前面有 2 字节小端长度头，只按整帧取出：低 12 位是帧长，高 4 位
-// 记下紧凑帧要用的位图字节数（3 位）和是否有条目失败（1 位），采样时就知道，取帧时不必
-// 再推算。采样写、SUB_READ 读，都在同一个执行上下文里顺序进行，所以没有锁。
+// 采样帧的环形缓冲。每帧前面有 2 字节或 3 字节小端长度头（由 kRingFrameHdrBytes 决定），
+// 只按整帧取出：前 2 字节（Header）的低 12 位（kLenMask，bits 0..11）是帧长，bit 15
+// （0x8000）表示是否有条目失败；紧凑帧需要的位图字节数：
+//   - 2 字节头（kHdrBytes == 2，适用于 kMaxItems <= 32）：bits 12..14 直接存 3 位位图字节数；
+//   - 3 字节头（kHdrBytes == 3，适用于 kMaxItems == 256 等更大项数）：第 3 字节完整存 8 位
+//     位图字节数（最多 32 字节）。
+// 采样写、SUB_READ 读，都在同一个执行上下文里顺序进行，所以没有锁。
 //
-// Ring buffer of sample frames. Each frame is preceded by a 2-byte little-endian length
-// head and is only taken out whole: the low 12 bits are the frame length, the high 4 bits
-// keep what compact frames need, the bitmap bytes (3 bits) and whether an item failed (1
-// bit), known when sampling so that taking need not work them out again. Sampling writes
-// and SUB_READ reads, both in the one execution context and one after the other, so there
-// is no lock.
+// Ring buffer of sample frames. Each frame is preceded by a 2-byte or 3-byte
+// little-endian length header (kRingFrameHdrBytes) and is taken out whole: bits 0..11
+// (kLenMask) of the first 2 bytes store the frame length, and bit 15 (0x8000) marks
+// whether any item failed; the compact-frame bitmap byte count is stored as:
+//   - 2-byte header (kHdrBytes == 2, up to 32 items): bits 12..14 hold the 3-bit bitmap
+//     byte count;
+//   - 3-byte header (kHdrBytes == 3, e.g. 256 items): the 3rd byte holds the full 8-bit
+//     bitmap byte count (up to 32 bytes).
+// Sampling writes and SUB_READ reads run sequentially in one execution context, so no lock
+// is needed.
 
 #include <cstdint>
 
 #include "xrdap/vendor/protocol.hpp"
-#include "xrdap_port.hpp"
 
 namespace XrDap::Vendor
 {
@@ -115,6 +138,8 @@ namespace XrDap::Vendor
 class FrameRing
 {
  public:
+  static constexpr uint32_t kHdrBytes = kRingFrameHdrBytes;
+
   /// 一次取帧的结果 / Result of one take.
   struct Taken
   {
@@ -154,6 +179,7 @@ class FrameRing
 
  private:
   uint16_t Header(uint32_t pos) const;
+  uint8_t BitmapLen(uint32_t pos) const;
   uint16_t FrameLen(uint32_t pos) const;
   void Pop(uint32_t& pos, uint16_t flen);
   void Fill(Taken& t) const;

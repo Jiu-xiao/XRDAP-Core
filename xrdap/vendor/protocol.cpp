@@ -211,9 +211,9 @@ uint8_t ParseSubStart(const uint8_t* req, uint16_t len, SubStartRequest& out)
   const uint32_t period = Get32(&req[1]);
   const uint8_t flags = req[5];
   const uint16_t count = Get16(&req[6]);
-  // flags: bit0 缓冲满时丢新帧，bit1 紧凑帧 / bit0 drop new frames when full, bit1
-  // compact frames.
-  if (period == 0U || (flags & 0xFCU) != 0U || count == 0U)
+  // flags: bit0 满时丢新帧，bit1 紧凑帧，bit2 还有分包(MORE)，bit3 追加(APPEND)
+  // flags: bit0 stop on full, bit1 compact frames, bit2 more packets, bit3 append.
+  if (period == 0U || (flags & 0xF0U) != 0U || count == 0U)
   {
     return kStatusArg;
   }
@@ -255,16 +255,18 @@ uint8_t ParseSubStart(const uint8_t* req, uint16_t len, SubStartRequest& out)
   {
     return kStatusArg;
   }
-  // 所有条目都到期时的一帧，加上缓冲里 2 字节的长度头 / One frame with every item due,
-  // plus its 2-byte length head in the ring.
+  // 所有条目都到期时的一帧，加上缓冲里长度头 / One frame with every item due, plus its
+  // length head in the ring.
   const uint32_t max_frame = 10U + (count + 7U) / 8U + values;
-  if (max_frame + 2U > kRingBytes)
+  if (max_frame + kRingFrameHdrBytes > kRingBytes)
   {
     return kStatusResource;
   }
   out.period_us = period;
-  out.stop_on_full = (flags & 1U) != 0U;
-  out.compact = (flags & 2U) != 0U;
+  out.stop_on_full = (flags & kSubFlagStopOnFull) != 0U;
+  out.compact = (flags & kSubFlagCompact) != 0U;
+  out.more = (flags & kSubFlagMore) != 0U;
+  out.append = (flags & kSubFlagAppend) != 0U;
   out.items = SubItemList{req + kHeadLen, end, count};
   return kStatusOk;
 }

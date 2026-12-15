@@ -106,10 +106,21 @@ TEST(GapGrowsWithBusyTime)
   TickAccount a;
   a.Begin();
   (void)a.OnWake(0);
-  // 875 + max(125, 218) > 1000：长帧留给别的任务至少占用的 1/4 / A long frame leaves
-  // other tasks at least a quarter of its busy time.
-  a.OnDone(0, 875, kPeriod);
-  CHECK(!a.OnWake(1).sample);
+  if constexpr (TickAccount::kDedicatedCore)
+  {
+    // 独占核零间隙：帧未跨过节拍 1 时仍采下一拍 1 / Dedicated-core zero gap: when the
+    // frame finishes before tick 1, tick 1 is still scheduled next.
+    a.OnDone(0, 875, kPeriod);
+    CHECK_EQ(a.Next(), 1U);
+    CHECK(a.OnWake(1).sample);
+  }
+  else
+  {
+    // 875 + max(125, 218) > 1000：长帧留给别的任务至少占用的 1/4 / A long frame leaves
+    // other tasks at least a quarter of its busy time.
+    a.OnDone(0, 875, kPeriod);
+    CHECK(!a.OnWake(1).sample);
+  }
 }
 
 TEST(GapAppliesAcrossSeveralPeriods)
@@ -117,15 +128,30 @@ TEST(GapAppliesAcrossSeveralPeriods)
   TickAccount a;
   a.Begin();
   (void)a.OnWake(0);
-  // 周期 50 us、一帧 95 us，采完时节拍 1 已到：95 + 23 = 118 us，下一个要采的是
-  // 节拍 3，不是紧接着到来的节拍 2 / Period 50 us, a 95 us frame, tick 1 already came:
-  // 95 + 23 = 118 us, so the next tick to sample is 3, not tick 2 arriving right away.
-  a.OnDone(1, 95, 50);
-  CHECK_EQ(a.Next(), 3U);
-  CHECK(!a.OnWake(2).sample);
-  const auto s = a.OnWake(3);
-  CHECK(s.sample);
-  CHECK_EQ(s.skipped, 2U);
+  if constexpr (TickAccount::kDedicatedCore)
+  {
+    // 独占核：采完时节拍 1 已到（跨拍），不强制额外间隙，下一拍直接采节拍 2 /
+    // Dedicated core: tick 1 arrived while busy (overrun); without forced gap, tick 2 is
+    // sampled next and tick 1 is counted as skipped without catch-up.
+    a.OnDone(1, 95, 50);
+    CHECK_EQ(a.Next(), 2U);
+    const auto s = a.OnWake(2);
+    CHECK(s.sample);
+    CHECK_EQ(s.tick, 2U);
+    CHECK_EQ(s.skipped, 1U);
+  }
+  else
+  {
+    // 周期 50 us、一帧 95 us，采完时节拍 1 已到：95 + 23 = 118 us，下一个要采的是
+    // 节拍 3，不是紧接着到来的节拍 2 / Period 50 us, a 95 us frame, tick 1 already came:
+    // 95 + 23 = 118 us, so the next tick to sample is 3, not tick 2 arriving right away.
+    a.OnDone(1, 95, 50);
+    CHECK_EQ(a.Next(), 3U);
+    CHECK(!a.OnWake(2).sample);
+    const auto s = a.OnWake(3);
+    CHECK(s.sample);
+    CHECK_EQ(s.skipped, 2U);
+  }
 }
 
 TEST(CountWrapsAround)
@@ -142,23 +168,36 @@ TEST(CountWrapsAround)
   a.OnDone(0xFFFFFFFDU, 10, 1000);
   CHECK_EQ(a.Next(), 0xFFFFFFFEU);
   CHECK(a.OnWake(0xFFFFFFFEU).sample);
-  // 周期 50 us、一帧 95 us 时下一个要采的节拍在 3 拍后，已过回绕点；回绕前后的计数都还没
-  // 到它 / With a 50 us period and a 95 us frame the next tick to sample is 3 ticks on,
-  // past the wrap; the counts on either side of the wrap have not reached it.
-  a.OnDone(0xFFFFFFFEU, 95, 50);
-  CHECK_EQ(a.Next(), 1U);
-  CHECK(!a.OnWake(0xFFFFFFFFU).sample);
-  CHECK(!a.OnWake(0U).sample);
-  const auto s = a.OnWake(1U);
-  CHECK(s.sample);
-  CHECK_EQ(s.skipped, 2U);
+  if constexpr (TickAccount::kDedicatedCore)
+  {
+    // 独占核跨回绕点：在途跨拍时直接排在 count_after + 1（0xFFFFFFFF 已过，排到 0）；
+    // 按时完成时排到 0xFFFFFFFF。
+    a.OnDone(0xFFFFFFFEU, 95, 50);
+    CHECK_EQ(a.Next(), 0xFFFFFFFFU);
+    CHECK(a.OnWake(0xFFFFFFFFU).sample);
+    a.OnDone(1U, 95, 50);  // overrun across 0 and 1
+    CHECK_EQ(a.Next(), 2U);
+    const auto s = a.OnWake(2U);
+    CHECK(s.sample);
+    CHECK_EQ(s.skipped, 2U);
+  }
+  else
+  {
+    // 周期 50 us、一帧 95 us 时下一个要采的节拍在 3 拍后，已过回绕点；回绕前后的计数都还没
+    // 到它 / With a 50 us period and a 95 us frame the next tick to sample is 3 ticks on,
+    // past the wrap; the counts on either side of the wrap have not reached it.
+    a.OnDone(0xFFFFFFFEU, 95, 50);
+    CHECK_EQ(a.Next(), 1U);
+    CHECK(!a.OnWake(0xFFFFFFFFU).sample);
+    CHECK(!a.OnWake(0U).sample);
+    const auto s = a.OnWake(1U);
+    CHECK(s.sample);
+    CHECK_EQ(s.skipped, 2U);
+  }
 }
 
 TEST(MinimumGapForShortPeriods)
 {
-  // 周期 50 us、占用不到 60 us 时间隙是最小值 15 us：35 + 15 正好一个周期，36 + 15 超过 /
-  // With a 50 us period and under 60 us busy the gap is the minimum of 15 us: 35 + 15 is
-  // exactly one period, 36 + 15 is above it.
   TickAccount a;
   a.Begin();
   (void)a.OnWake(0);
@@ -167,7 +206,19 @@ TEST(MinimumGapForShortPeriods)
   a.Begin();
   (void)a.OnWake(0);
   a.OnDone(0, 36, 50);
-  CHECK_EQ(a.Next(), 2U);
+  if constexpr (TickAccount::kDedicatedCore)
+  {
+    // 独占核：kMinGapUs == 0，只要未跨拍，36 us < 50 us 仍排在下一拍 1 / Dedicated core:
+    // kMinGapUs == 0, 36 us < 50 us still schedules tick 1 when count_after == 0.
+    CHECK_EQ(a.Next(), 1U);
+  }
+  else
+  {
+    // 周期 50 us、占用不到 60 us 时间隙是最小值 15 us：35 + 15 正好一个周期，36 + 15 超过 /
+    // With a 50 us period and under 60 us busy the gap is the minimum of 15 us: 35 + 15 is
+    // exactly one period, 36 + 15 is above it.
+    CHECK_EQ(a.Next(), 2U);
+  }
 }
 
 TEST(BeginRestartsAtZero)

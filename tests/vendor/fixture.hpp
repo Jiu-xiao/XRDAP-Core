@@ -76,6 +76,9 @@ class ModelSwd final : public LibXR::Debug::Swd
   unsigned enters = 0;
   std::atomic<unsigned> memory_reads{0U};
   unsigned csw_reads = 0;
+  unsigned csw_writes = 0;
+  unsigned select_writes = 0;
+  unsigned transfers = 0;
   unsigned tar_writes = 0;
   unsigned drw_attempts = 0;
   std::vector<uint32_t> addresses;
@@ -107,6 +110,7 @@ class ModelSwd final : public LibXR::Debug::Swd
   ErrorCode SeqReadBits(uint32_t, uint8_t*) override { return ErrorCode::OK; }
   ErrorCode Transfer(const Request& req, Response& resp) override
   {
+    ++transfers;
     resp = {};
     resp.ack = (desynced || missing) ? Ack::NO_ACK : Ack::OK;
     if (resp.ack == Ack::OK)
@@ -157,6 +161,7 @@ class ModelSwd final : public LibXR::Debug::Swd
       }
       else if (req.addr2b == kDpSelect)
       {
+        ++select_writes;
         select_ = req.wdata;
       }
       return;
@@ -237,6 +242,7 @@ class ModelSwd final : public LibXR::Debug::Swd
   {
     if (req.addr2b == kApCsw)
     {
+      ++csw_writes;
       csw[ap] = req.wdata;
     }
     else if (req.addr2b == kApTar)

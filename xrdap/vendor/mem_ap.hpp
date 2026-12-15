@@ -39,6 +39,10 @@ class MemAp
     uint32_t written_csw = 0;
     /// written_csw 有效 / written_csw is valid.
     bool written = false;
+    /// 最近一次在 AddrInc=OFF 下写入的 TAR / Last TAR written while AddrInc=OFF.
+    uint32_t written_tar = 0;
+    /// written_tar 有效 / written_tar is valid.
+    bool tar_valid = false;
   };
 
   /// 一次 SWD 访问的作用域：结束时让 SELECT 缓存失效。SWD 只在执行上下文里访问，所以不加
@@ -48,12 +52,22 @@ class MemAp
   {
    public:
     explicit Access(MemAp& mem) : mem_(mem) {}
-    ~Access() { mem_.swd_.InvalidateSelectCache(); }
+    ~Access()
+    {
+      if (!keep_select_)
+      {
+        mem_.swd_.InvalidateSelectCache();
+      }
+    }
+    /// Preserve the DP SELECT cache across the end of this Access when owned by active
+    /// sampling and no SWD error occurred.
+    void KeepSelect() { keep_select_ = true; }
     Access(const Access&) = delete;
     Access& operator=(const Access&) = delete;
 
    private:
     MemAp& mem_;
+    bool keep_select_ = false;
   };
 
   /// @param swd SWD 实现，生命周期需长于本对象 / SWD implementation; must outlive this
@@ -110,6 +124,29 @@ class MemAp
   /// No failed target read is replayed. Called inside an Access, count is nonzero.
   uint16_t ReadWords(ApState& ap, uint32_t addr, uint16_t count, uint8_t* out);
 
+  /// Steady-state aligned 32-bit single-item read for the sampler fast path.
+  bool ReadSingleWordFast(ApState& ap, uint32_t addr, uint32_t& val);
+
+  struct DiscreteResult
+  {
+    /// Number of leading items whose values were confirmed and written to `out`.
+    uint16_t confirmed = 0;
+    /// Number of leading items already issued/settled (never re-read past failure).
+    uint16_t done = 0;
+  };
+
+  /// @brief 读一串同 AP 同宽度的静态对齐项，用 posted DRW 流水线分摊 RDBUFF。
+  /// @return confirmed 为成功写入 out 的前几项；[confirmed, done) 为已发出或已失败、不能重读的项。
+  DiscreteResult ReadDiscrete(ApState& ap, uint8_t size, const SubItem* items,
+                              const uint16_t* order, uint16_t count, uint8_t* out);
+
+  /// 缓存状态代数：任何非采样路径改写了 AP/CSW 时递增 / Bumped whenever CSW state changes
+  /// outside the active sampler's cached ApState.
+  uint32_t CswEpoch() const { return csw_epoch_; }
+
+  /// 让底层 SWD SELECT 缓存失效（例如采样停止后）/ Invalidate the SWD SELECT cache.
+  void InvalidateSelect() { swd_.InvalidateSelectCache(); }
+
  private:
   using Ack = LibXR::Debug::SwdProtocol::Ack;
 
@@ -122,8 +159,8 @@ class MemAp
   bool TxnOk(LibXR::ErrorCode ec, const Ack& ack);
 
   bool SetSize(ApState& st, uint8_t size, bool increment = false);
-  bool ReadWord(uint32_t addr, uint32_t& val);
-  bool WriteWord(uint32_t addr, uint32_t val);
+  bool ReadWord(ApState& ap, uint32_t addr, uint32_t& val);
+  bool WriteWord(ApState& ap, uint32_t addr, uint32_t val);
   /// @brief 检查最近一次写之后 DP 有没有粘滞错误 / Check the DP for sticky errors after
   ///        the last write.
   /// @return 没有错误返回 true；有错误时已清除粘滞位 / true when clean; on an error the
@@ -139,12 +176,13 @@ class MemAp
   ///       the sticky error bits in CTRL/STAT are checked.
   bool CheckCtrlStat();
   void ClearSticky();
-  bool Resolve(const Item& it, uint32_t& addr, uint8_t& st);
+  bool Resolve(ApState& ap, const Item& it, uint32_t& addr, uint8_t& st);
   uint8_t ReadValue(ApState& ap, uint8_t size, uint32_t addr, uint8_t* out);
 
   LibXR::Debug::Swd& swd_;
   ApState ap_[kMaxAps];
   uint8_t ap_count_ = 0U;
+  uint32_t csw_epoch_ = 0U;
   /// A transaction failed since the last ResetCache; blocks CSW reuse. Inside an Access.
   bool failed_since_reset_ = false;
 };

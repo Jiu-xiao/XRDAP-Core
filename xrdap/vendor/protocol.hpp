@@ -45,9 +45,12 @@ constexpr uint8_t kVersion = 2;
 /// 功能位 bit6：支持紧凑帧(docs/protocol.md 3.5)/ Feature bit 6: compact frames are
 /// supported (docs/protocol.md 3.5).
 constexpr uint32_t kFeatureCompactFrames = 1U << 6;
-/// 功能位：READ | WRITE | 采样 | 8 字节访问 | 紧凑帧 / Feature bits: READ | WRITE |
-/// sampling | 8-byte access | compact frames.
-constexpr uint32_t kFeatures = 0x0FU | kFeatureCompactFrames;
+/// 功能位 bit7：支持分包 SUB_START(docs/protocol.md 3.4)/ Feature bit 7: multi-packet
+/// SUB_START is supported (docs/protocol.md 3.4).
+constexpr uint32_t kFeatureMultiSubStart = 1U << 7;
+/// 功能位：READ | WRITE | 采样 | 8 字节访问 | 紧凑帧 | 分包 SUB_START / Feature bits:
+/// READ | WRITE | sampling | 8-byte access | compact frames | multi-packet SUB_START.
+constexpr uint32_t kFeatures = 0x0FU | kFeatureCompactFrames | kFeatureMultiSubStart;
 /// 功能位 bit5:探针有控制口(docs/protocol.md 3.7.1)/ Feature bit 5: the probe has a
 /// control port (docs/protocol.md 3.7.1).
 constexpr uint32_t kFeatureControl = 1U << 5;
@@ -55,8 +58,24 @@ constexpr uint32_t kFeatureControl = 1U << 5;
 /// vendor/wifi_command.hpp)/ Feature bit 4: Wi-Fi configuration, vendor command 0x86
 /// (docs/protocol.md 3.7, codec in vendor/wifi_command.hpp).
 constexpr uint32_t kFeatureWifi = 1U << 4;
-/// 一条命令最多的条目数 / Maximum items per command.
+/// 一条命令最多的条目数（平台可通过 XRDAP_PORT_MAX_ITEMS 配置，最高 256）/ Maximum
+/// items per command/subscription (platform-configurable via XRDAP_PORT_MAX_ITEMS, up to
+/// 256).
+#ifdef XRDAP_PORT_MAX_ITEMS
+constexpr uint16_t kMaxItems = static_cast<uint16_t>(XRDAP_PORT_MAX_ITEMS);
+#else
 constexpr uint16_t kMaxItems = 32;
+#endif
+static_assert(kMaxItems >= 1U && kMaxItems <= 256U, "kMaxItems must be in [1, 256]");
+/// SUB_START 标志位：bit0 满时丢新帧，bit1 紧凑帧，bit2 还有后续分包，bit3 追加到已暂存条目
+/// SUB_START flag bits: bit0 stop on full, bit1 compact frames, bit2 more packets follow,
+/// bit3 append to staged items.
+constexpr uint8_t kSubFlagStopOnFull = 1U << 0;
+constexpr uint8_t kSubFlagCompact = 1U << 1;
+constexpr uint8_t kSubFlagMore = 1U << 2;
+constexpr uint8_t kSubFlagAppend = 1U << 3;
+/// 帧环形缓冲里每帧前置长度头的字节数 / Frame ring internal header size per frame.
+constexpr uint32_t kRingFrameHdrBytes = (((kMaxItems + 7U) / 8U) > 7U) ? 3U : 2U;
 /// 指针链最大深度 / Maximum pointer-chain depth.
 constexpr uint8_t kMaxDepth = 8;
 /// 一条命令里最多用到的 AP 数 / Maximum distinct APs in one command.
@@ -73,6 +92,18 @@ constexpr uint16_t kMaxFrameBytes = 10U + (kMaxItems + 7U) / 8U + kMaxItems * 8U
 constexpr uint16_t kInfoReplyLen = 22U;
 /// SUB_READ 回复头的字节数 / Bytes of the SUB_READ reply head.
 constexpr uint16_t kSubReadHeaderLen = 24U;
+/// 探针支持的单个 DAP 响应包上限（默认 1024 B，可由平台覆盖）/ Maximum DAP packet size
+/// supported by the probe (default 1024 B, platform-configurable).
+#ifdef XRDAP_PORT_MAX_PACKET_BYTES
+constexpr uint16_t kMaxPacketBytes = static_cast<uint16_t>(XRDAP_PORT_MAX_PACKET_BYTES);
+#else
+constexpr uint16_t kMaxPacketBytes = 1024U;
+#endif
+static_assert(kMaxPacketBytes > kSubReadHeaderLen,
+              "kMaxPacketBytes must exceed SUB_READ header");
+/// 单帧最大允许字节数（必须能放进一次 SUB_READ 回复）/ Maximum deliverable single-tick
+/// sample frame bytes (must fit into one SUB_READ reply).
+constexpr uint16_t kMaxSubReadFrameBytes = kMaxPacketBytes - kSubReadHeaderLen;
 
 /// 命令状态：成功 / Command status: success.
 constexpr uint8_t kStatusOk = 0x00;
@@ -346,6 +377,8 @@ struct SubStartRequest
   uint32_t period_us = 0U;    ///< 周期 / Period.
   bool stop_on_full = false;  ///< 缓冲满时丢新帧 / Drop new frames when full.
   bool compact = false;       ///< SUB_READ 用紧凑帧 / SUB_READ uses compact frames.
+  bool more = false;          ///< 还有后续 SUB_START 分包 / More SUB_START chunks follow.
+  bool append = false;        ///< 追加到已暂存条目 / Append to previously staged items.
   SubItemList items{nullptr, nullptr, 0U};  ///< 条目，仍在请求字节里 / Items, still in
                                             ///< the request bytes.
 };

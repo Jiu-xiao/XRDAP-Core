@@ -314,3 +314,70 @@ TEST(FailedCswDiscoveryDoesNotPoisonLaterCommands)
   t.mem.ResetCache(true);
   CHECK_EQ(t.Read(kAddr), ModelSwd::Value(0U, kAddr));
 }
+
+TEST(ReadDiscreteExtractsLanesAndIsolatesMidBatchFaults)
+{
+  using XrDap::Vendor::Get16;
+  using XrDap::Vendor::SubItem;
+
+  // u8 lane offsets 0, 1, 2, 3 across discrete words
+  {
+    BurstTarget t;
+    SubItem subs[4] = {};
+    uint16_t order[4] = {0U, 1U, 2U, 3U};
+    for (uint16_t i = 0; i < 4U; ++i)
+    {
+      subs[i].item = WordAt(kAddr + i * 64U + i);
+      subs[i].item.size = 1U;
+    }
+    uint8_t out[4] = {};
+    CHECK_EQ(t.mem.ReadDiscrete(t.ap, 1U, subs, order, 4U, out).confirmed, 4U);
+    for (uint16_t i = 0; i < 4U; ++i)
+    {
+      const uint32_t word = ModelSwd::Value(0U, subs[i].item.base);
+      CHECK_EQ(out[i], static_cast<uint8_t>(word >> ((subs[i].item.base & 3U) * 8U)));
+    }
+  }
+
+  // u16 lane offsets 0 and 2
+  {
+    BurstTarget t;
+    SubItem subs[2] = {};
+    uint16_t order[2] = {0U, 1U};
+    subs[0].item = WordAt(kAddr + 0x100U);
+    subs[0].item.size = 2U;
+    subs[1].item = WordAt(kAddr + 0x142U);
+    subs[1].item.size = 2U;
+    uint8_t out[4] = {};
+    CHECK_EQ(t.mem.ReadDiscrete(t.ap, 2U, subs, order, 2U, out).confirmed, 2U);
+    CHECK_EQ(Get16(out), static_cast<uint16_t>(ModelSwd::Value(0U, subs[0].item.base)));
+    CHECK_EQ(Get16(out + 2U),
+             static_cast<uint16_t>(ModelSwd::Value(0U, subs[1].item.base) >> 16U));
+  }
+
+  // Fault & parity attribution across 4 discrete u32 items (with done count)
+  auto run_fault = [](Injection inject, uint16_t expected_confirmed, uint16_t expected_done)
+  {
+    BurstTarget t;
+    SubItem subs[4] = {};
+    uint16_t order[4] = {0U, 1U, 2U, 3U};
+    for (uint16_t i = 0; i < 4U; ++i)
+    {
+      subs[i].item = WordAt(kAddr + i * 64U);
+    }
+    inject(t.swd);
+    uint8_t out[16] = {};
+    const auto res = t.mem.ReadDiscrete(t.ap, 4U, subs, order, 4U, out);
+    CHECK_EQ(res.confirmed, expected_confirmed);
+    CHECK_EQ(res.done, expected_done);
+    CHECK(!t.ap.written);
+    for (uint16_t i = 0; i < expected_confirmed; ++i)
+    {
+      CHECK_EQ(Get32(out + i * 4U), ModelSwd::Value(0U, subs[i].item.base));
+    }
+  };
+  run_fault([](ModelSwd& swd) { swd.fail_drw = 2U; }, 0U, 2U);
+  run_fault([](ModelSwd& swd) { swd.fail_drw = 3U; }, 1U, 3U);
+  run_fault([](ModelSwd& swd) { swd.parity_drw = 2U; }, 0U, 2U);
+  run_fault(BadParityOnRdbuff, 3U, 4U);
+}

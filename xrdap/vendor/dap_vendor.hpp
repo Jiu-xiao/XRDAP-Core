@@ -195,6 +195,9 @@ class DapVendor
   /// @note 中断上下文 / Interrupt context.
   void OnTickIsr(uint32_t elapsed_ticks = 1U) { sampler_.OnTickIsr(elapsed_ticks); }
 
+  /// @brief 执行上下文自旋节拍推进（无 ISR）/ Direct tick advance for ISR-free spin mode.
+  void OnTickPoll(uint32_t elapsed_ticks = 1U) { sampler_.OnTickPoll(elapsed_ticks); }
+
  private:
   static bool KeepSampling(void* ctx, uint32_t epoch);
 

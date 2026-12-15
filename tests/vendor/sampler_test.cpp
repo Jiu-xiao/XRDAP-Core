@@ -263,3 +263,221 @@ TEST(NoTickNoFrame)
   (void)r.SampleNow();
   CHECK_EQ(r.Tick(0U).frames, 0U);
 }
+
+TEST(DiscretePipelineAndCswSelectCacheCutSwdTransactions)
+{
+  // 1x u32 steady-state tick: 2 SWD transfers (DRW, RDBUFF); SELECT, CSW & TAR cached
+  {
+    Rig r;
+    r.Start({WordAt(kAddr)});
+    const unsigned sel_start = r.swd.select_writes;
+    const unsigned csw_start = r.swd.csw_writes;
+    const unsigned tar_start = r.swd.tar_writes;
+    const unsigned tx_start = r.swd.transfers;
+    (void)r.SampleNow();  // Tick 0: primes SELECT, CSW & TAR (5 transfers total)
+    CHECK_EQ(r.swd.select_writes - sel_start, 1U);
+    CHECK_EQ(r.swd.csw_writes - csw_start, 1U);
+    CHECK_EQ(r.swd.tar_writes - tar_start, 1U);
+    CHECK_EQ(r.swd.transfers - tx_start, 5U);
+
+    const unsigned tx0 = r.swd.transfers;
+    const unsigned sel0 = r.swd.select_writes;
+    const unsigned csw0 = r.swd.csw_writes;
+    const unsigned tar0 = r.swd.tar_writes;
+    (void)r.Tick();  // Tick 1: cached SELECT, CSW & TAR -> 2 transfers only
+    CHECK_EQ(r.swd.select_writes - sel0, 0U);
+    CHECK_EQ(r.swd.csw_writes - csw0, 0U);
+    CHECK_EQ(r.swd.tar_writes - tar0, 0U);
+    CHECK_EQ(r.swd.transfers - tx0, 2U);
+    CHECK_EQ(r.frame[kBitmap], 0U);
+    CHECK_EQ(Get32(r.frame + kValues), ModelSwd::Value(0U, kAddr));
+
+    // Non-sampling MemAp::Read invalidates TAR/CSW cache; next tick re-issues TAR & CSW
+    uint8_t other[4] = {};
+    {
+      XrDap::Vendor::MemAp::Access access(r.mem);
+      CHECK_EQ(r.mem.Read(WordAt(kAddr + 64U), other), XrDap::Vendor::kItemOk);
+    }
+    const unsigned tar1 = r.swd.tar_writes;
+    const unsigned csw1 = r.swd.csw_writes;
+    (void)r.Tick();
+    CHECK_EQ(r.swd.csw_writes - csw1, 1U);
+    CHECK_EQ(r.swd.tar_writes - tar1, 1U);
+    CHECK_EQ(r.frame[kBitmap], 0U);
+    CHECK_EQ(Get32(r.frame + kValues), ModelSwd::Value(0U, kAddr));
+
+    // SWD DRW fault invalidates TAR cache; once link recovers, TAR is written again
+    r.swd.fail_drw = r.swd.drw_attempts + 1U;
+    (void)r.Tick();
+    CHECK_EQ(r.frame[kBitmap], 1U);
+    const unsigned tar2 = r.swd.tar_writes;
+    (void)r.Tick();
+    CHECK_EQ(r.swd.tar_writes - tar2, 1U);
+    CHECK_EQ(r.frame[kBitmap], 0U);
+    CHECK_EQ(Get32(r.frame + kValues), ModelSwd::Value(0U, kAddr));
+  }
+
+  // 8x and 16x discrete u32 steady-state ticks: 2N + 1 SWD transfers (17 and 33)
+  auto check_discrete_n = [](uint16_t n, unsigned expected_tx)
+  {
+    Rig r;
+    std::vector<Item> items;
+    items.reserve(n);
+    for (uint16_t i = 0; i < n; ++i)
+    {
+      items.push_back(WordAt(kAddr + i * 64U));
+    }
+    r.Start(items);
+    uint8_t big_frame[128] = {};
+    r.sampler.Sample(r.timer);
+    auto t0 = r.sampler.TakeFrames(big_frame, sizeof(big_frame), false);
+    CHECK_EQ(t0.frames, 1U);
+
+    const unsigned tx0 = r.swd.transfers;
+    const unsigned sel0 = r.swd.select_writes;
+    const unsigned csw0 = r.swd.csw_writes;
+    r.sampler.OnTickIsr(1U);
+    r.sampler.Sample(r.timer);
+    auto t1 = r.sampler.TakeFrames(big_frame, sizeof(big_frame), false);
+    CHECK_EQ(t1.frames, 1U);
+    CHECK_EQ(r.swd.select_writes - sel0, 0U);
+    CHECK_EQ(r.swd.csw_writes - csw0, 0U);
+    CHECK_EQ(r.swd.transfers - tx0, expected_tx);
+    const unsigned bm = (n + 7U) / 8U;
+    for (unsigned b = 0U; b < bm; ++b)
+    {
+      CHECK_EQ(big_frame[kBitmap + b], 0U);
+    }
+    for (uint16_t i = 0; i < n; ++i)
+    {
+      CHECK_EQ(Get32(big_frame + kBitmap + bm + i * 4U),
+               ModelSwd::Value(0U, kAddr + i * 64U));
+    }
+  };
+  check_discrete_n(8U, 17U);
+  check_discrete_n(16U, 33U);
+
+  // DRW fault and DRW parity error inside 4-item discrete pipeline never re-read posted addresses
+  for (bool use_parity : {false, true})
+  {
+    Rig r;
+    std::vector<Item> items;
+    for (uint16_t i = 0; i < 4U; ++i)
+    {
+      items.push_back(WordAt(kAddr + i * 64U));
+    }
+    r.Start(items);
+    (void)r.SampleNow();
+    const unsigned reads_before = r.swd.memory_reads.load();
+    r.swd.addresses.clear();
+    if (use_parity)
+    {
+      r.swd.parity_drw = r.swd.drw_attempts + 2U;  // DRW[1] parity error after posting item 1
+    }
+    else
+    {
+      r.swd.fail_drw = r.swd.drw_attempts + 3U;  // item 0 ok, DRW[2] fault after posting item 2
+    }
+    (void)r.Tick();
+    if (use_parity)
+    {
+      CHECK_EQ(r.frame[kBitmap], 0x03U);  // item 0 + item 1 marked failed, neither re-read
+      CHECK_EQ(r.swd.memory_reads.load() - reads_before, 4U);
+      CHECK_EQ(Get32(r.frame + kValues + 8U), ModelSwd::Value(0U, kAddr + 128U));
+      CHECK_EQ(Get32(r.frame + kValues + 12U), ModelSwd::Value(0U, kAddr + 192U));
+    }
+    else
+    {
+      CHECK_EQ(r.frame[kBitmap], 0x06U);  // item 1 + item 2 marked failed, neither re-read
+      CHECK_EQ(r.swd.memory_reads.load() - reads_before, 3U);  // fail_drw=3 failed before target read of item 2
+      CHECK_EQ(Get32(r.frame + kValues), ModelSwd::Value(0U, kAddr));
+      CHECK_EQ(Get32(r.frame + kValues + 12U), ModelSwd::Value(0U, kAddr + 192U));
+    }
+  }
+
+  // Stop() + intervening MemAp command invalidates cached SELECT and CSW
+  {
+    Rig r;
+    r.Start({WordAt(kAddr)});
+    (void)r.SampleNow();
+    const unsigned sel_before = r.swd.select_writes;
+    r.sampler.Stop();
+    uint8_t buf[4] = {};
+    {
+      MemAp::Access access(r.mem);
+      CHECK_EQ(r.mem.Read(WordAt(kAddr + 64U), buf), 0U);
+    }
+    CHECK(r.swd.select_writes > sel_before);
+  }
+
+  // UINT32_MAX tick must not wrap 32-bit (step.tick + phase) and collide disjoint phases
+  {
+    Rig r;
+    std::vector<uint8_t> body;
+    XrDapTest::AppendItem(body, WordAt(kAddr), 1U);
+    XrDapTest::AppendLe(body, 3U, 2U);
+    XrDapTest::AppendLe(body, 0U, 2U);
+    XrDapTest::AppendItem(body, WordAt(kAddr + 64U), 2U);
+    XrDapTest::AppendLe(body, 3U, 2U);
+    XrDapTest::AppendLe(body, 1U, 2U);
+    const XrDap::Vendor::SubItemList list = {body.data(), body.data() + body.size(), 2U};
+    CHECK_EQ(r.sampler.Start(list, kPeriodUs, false, 1U), 0x00U);
+    (void)r.SampleNow();  // tick 0: item 0 only (15 B)
+    (void)r.Tick(0x7FFFFFFFU);
+    (void)r.Tick(0x7FFFFFFFU);
+    const auto got_max = r.Tick(1U);  // tick 0xFFFFFFFFU
+    CHECK_EQ(got_max.frames, 1U);
+    CHECK_EQ(Get32(r.frame), 0xFFFFFFFFU);
+    CHECK_EQ(got_max.bytes, 15U);  // item 0 due (UINT32_MAX % 3 == 0), item 1 (phase=1) NOT due
+  }
+
+  // Failed items leave strictly zero payload (no stale bytes from wrapped non-zero FrameRing slots)
+  auto fill_ring = [](Rig& r) {
+    for (unsigned i = 0U; i < 1200U; ++i)
+    {
+      (void)r.Tick();
+    }
+  };
+  {
+    // Contiguous ReadWords partial failure after wrapping FrameRing with non-zero reads
+    Rig r;
+    r.Start({WordAt(kAddr), WordAt(kAddr + 4U), WordAt(kAddr + 8U)});
+    (void)r.SampleNow();
+    fill_ring(r);
+    CHECK_EQ(r.frame[kBitmap], 0x00U);
+    CHECK(Get32(r.frame + kValues + 4U) != 0U);
+    r.swd.fail_drw = r.swd.drw_attempts + 2U;  // fail after first word
+    (void)r.Tick();
+    CHECK((r.frame[kBitmap] & 0x06U) == 0x06U);
+    CHECK_EQ(Get32(r.frame + kValues + 4U), 0U);
+    CHECK_EQ(Get32(r.frame + kValues + 8U), 0U);
+  }
+  {
+    // Discrete ReadDiscrete failure after wrapping FrameRing with non-zero reads
+    Rig r;
+    r.Start({WordAt(kAddr), WordAt(kAddr + 64U), WordAt(kAddr + 128U)});
+    (void)r.SampleNow();
+    fill_ring(r);
+    CHECK(Get32(r.frame + kValues + 4U) != 0U);
+    r.swd.fail_drw = r.swd.drw_attempts + 2U;  // item 1 fails
+    (void)r.Tick();
+    CHECK((r.frame[kBitmap] & 0x02U) != 0U);
+    CHECK_EQ(Get32(r.frame + kValues + 4U), 0U);
+  }
+  {
+    // ReadItem single failure (null pointer chain) leaves zero payload after wrapped non-zero reads
+    Rig r;
+    Item ptr = WordAt(0x20000008U);
+    ptr.n = 1U;
+    ptr.deref[0] = 0;
+    r.Start({WordAt(kAddr), ptr});
+    (void)r.SampleNow();
+    fill_ring(r);
+    CHECK(Get32(r.frame + kValues + 4U) != 0U);
+    // Make deref read at 0x20000008U return 0 -> kItemNull while kAddr stays valid
+    r.swd.value_bias = 0U - ModelSwd::Value(0U, 0x20000008U);
+    (void)r.Tick();
+    CHECK_EQ(r.frame[kBitmap], 0x02U);
+    CHECK_EQ(Get32(r.frame + kValues + 4U), 0U);
+  }
+}

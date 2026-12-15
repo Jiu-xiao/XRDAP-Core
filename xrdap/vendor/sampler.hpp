@@ -82,6 +82,21 @@ class SamplerCore
   }
   ~SamplerCore() = default;
 
+  /// @brief 校验并读各 AP 的 CSW（使用已填入 items_[0..count) 的条目）/ Save configuration
+  ///        and read every AP's CSW for items_[0..count).
+  uint8_t ApplyItems(uint16_t count, uint32_t period_us, bool stop_on_full,
+                     uint32_t session);
+
+  /// @brief 暂存分包 SUB_START 的条目（不使用额外缓冲，直接写入 items_[]）/ Stage items
+  ///        from a multi-packet SUB_START directly into items_[].
+  uint8_t StageItems(const SubItemList& items, bool append);
+
+  /// @brief 用已暂存的条目配置采样 / Configure sampling from previously staged items.
+  uint8_t ConfigureStaged(uint32_t period_us, bool stop_on_full, uint32_t session);
+
+  /// 清除未完成的分包暂存条目 / Discard any incomplete multi-packet SUB_START items.
+  void ClearStaged() { staged_count_ = 0U; }
+
   /// @brief 保存这组已校验过的条目，读各 AP 的 CSW / Save these validated items and read
   ///        every AP's CSW.
   /// @return kStatusOk；读 CSW 失败时 kStatusNoTarget / kStatusOk; kStatusNoTarget when a
@@ -127,6 +142,7 @@ class SamplerCore
     resync_pending_ = false;
     resync_after_us_ = 0U;
   }
+  bool ResyncPending() const { return resync_pending_; }
 
  private:
   struct ApCsw
@@ -138,13 +154,39 @@ class SamplerCore
 
   const ApCsw* FindCsw(uint8_t ap) const;
 
+  enum class FastMode : uint8_t
+  {
+    kGeneric,
+    kSingleWord,
+    kContigWords,
+    kDiscreteSame,
+  };
+
+  template <FastMode Mode>
+  void SampleFast(const TickAccount::Step& step, uint64_t now);
+
   // 以下在 MemAp::Access 里读写 / The members below are read and written inside a
   // MemAp::Access.
   SubItem items_[kMaxItems];
   uint16_t count_ = 0U;
+  uint16_t staged_count_ = 0U;
   bool stop_on_full_ = false;
+  bool all_div1_ = false;
+  uint16_t all_div1_values_size_ = 0U;
+  FastMode fast_mode_ = FastMode::kGeneric;
+  uint8_t fast_ap_ = 0U;
+  uint8_t fast_size_ = 4U;
+  uint16_t fast_bitmap_ = 1U;
+  uint32_t fast_addr_ = 0U;
   ApCsw csw_[kMaxAps];
   uint8_t csw_count_ = 0U;
+  MemAp::ApState cached_ap_{};
+  uint32_t cached_csw_epoch_ = 0U;
+
+  // SampleTick 使用的工作缓冲，放在对象内以保持任务栈深度不变 / Scratch buffers used by
+  // SampleTick, kept in the object so DAP task stack usage stays constant.
+  uint8_t frame_buf_[kMaxFrameBytes] = {};
+  uint16_t order_buf_[kMaxItems] = {};
 
   // 以下只在执行上下文里用 / The members below are used only in the execution
   // context.
@@ -179,7 +221,36 @@ class Sampler : public SamplerCore
   uint8_t Start(const SubItemList& items, uint32_t period_us, bool stop_on_full,
                 uint32_t session)
   {
+    ClearStaged();
     const uint8_t status = Configure(items, period_us, stop_on_full, session);
+    if (status != kStatusOk)
+    {
+      return status;
+    }
+    ClearFrames();
+    ++gen_;
+    active_.store(1U, std::memory_order_relaxed);
+    return kStatusOk;
+  }
+
+  /// @brief 暂存分包 SUB_START 的条目（未正在采样时）/ Stage items from one chunk of a
+  ///        multi-packet SUB_START while not actively sampling.
+  uint8_t Stage(const SubItemList& items, bool append)
+  {
+    if (Active())
+    {
+      return kStatusState;
+    }
+    return StageItems(items, append);
+  }
+
+  /// 清除未完成的分包暂存条目 / Clear staged multi-packet SUB_START items.
+  void ClearStaged() { SamplerCore::ClearStaged(); }
+
+  /// @brief 用已暂存的条目开始采样 / Start sampling using previously staged items.
+  uint8_t StartStaged(uint32_t period_us, bool stop_on_full, uint32_t session)
+  {
+    const uint8_t status = ConfigureStaged(period_us, stop_on_full, session);
     if (status != kStatusOk)
     {
       return status;
@@ -192,7 +263,11 @@ class Sampler : public SamplerCore
 
   /// 停止采样；下一次 Sample() 停定时器 / Stop sampling; the next Sample() stops the
   /// timer.
-  void Stop() { active_.store(0U, std::memory_order_relaxed); }
+  void Stop()
+  {
+    active_.store(0U, std::memory_order_relaxed);
+    mem_.InvalidateSelect();
+  }
 
   /// @brief 是否正在采样 / Whether sampling is running.
   /// @note 任何上下文 / Any context.
@@ -244,6 +319,16 @@ class Sampler : public SamplerCore
     }
   }
 
+  /// @brief 执行上下文直接推进节拍计数（无 ISR / 无唤醒自旋模式使用）/ Advance tick
+  ///        count directly from the execution context (ISR-free spin-wait mode).
+  void OnTickPoll(uint32_t elapsed_ticks = 1U)
+  {
+    if (elapsed_ticks != 0U)
+    {
+      ticks_.fetch_add(elapsed_ticks, std::memory_order_relaxed);
+    }
+  }
+
   /// @brief 执行上下文每一轮调用：按需开关定时器，到了要采的节拍就采一帧，再定下一次唤醒
   ///        的计数 / Called once per round of the execution context: start or stop the
   ///        timer as needed, sample one frame when the tick to sample came, then set the
@@ -275,10 +360,18 @@ class Sampler : public SamplerCore
     const TickAccount::Step step = account_.OnWake(count);
     if (step.sample)
     {
-      const auto t0 = static_cast<uint32_t>(SamplerNowUs());
-      SampleTick(step);
-      const auto busy = static_cast<uint32_t>(SamplerNowUs()) - t0;
-      account_.OnDone(Ticks(), busy, period_us_);
+      if constexpr (TickAccount::kDedicatedCore)
+      {
+        SampleTick(step);
+        account_.OnDone(Ticks(), 0U, period_us_);
+      }
+      else
+      {
+        const auto t0 = static_cast<uint32_t>(SamplerNowUs());
+        SampleTick(step);
+        const auto busy = static_cast<uint32_t>(SamplerNowUs()) - t0;
+        account_.OnDone(Ticks(), busy, period_us_);
+      }
 
       if (!keep_(keep_ctx_, session_))
       {
@@ -286,6 +379,10 @@ class Sampler : public SamplerCore
         StopTimer(timer);
         return false;
       }
+    }
+    if (Active() && !ResyncPending())
+    {
+      access.KeepSelect();
     }
     return Arm(account_.Next());
   }

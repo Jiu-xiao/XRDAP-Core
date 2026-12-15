@@ -69,6 +69,7 @@ void DapVendor::CheckUsbReset()
 
 void DapVendor::Drop()
 {
+  sampler_.ClearStaged();
   connected_link_.store(static_cast<uint32_t>(Transport::NONE));
   epoch_.fetch_add(1U);
 }
@@ -124,6 +125,7 @@ DapVendor::Result DapVendor::OnCommand(const uint8_t* req, uint16_t len, uint8_t
     const uint8_t port = (len >= 2U) ? req[1] : 0U;
     if (port == 0U || port == 1U)
     {
+      sampler_.ClearStaged();
       connected_epoch_ = epoch_.load();
       if (current_link_ == Transport::USB && usb_resets_ != nullptr)
       {
@@ -343,16 +345,34 @@ bool DapVendor::CmdSubStart(const uint8_t* req, uint16_t len, uint8_t* resp,
   const uint8_t st = ParseSubStart(req, len, start);
   if (st != kStatusOk)
   {
+    sampler_.ClearStaged();
     return Reply(resp, st, out);
   }
   if (!Connected())
   {
+    sampler_.ClearStaged();
     return Reply(resp, kStatusNoTarget, out);
+  }
+  if (start.more)
+  {
+    return Reply(resp, sampler_.Stage(start.items, start.append), out);
   }
   // 采样随发起它的连接作废而停 / Sampling stops when the connection that started it
   // lapses.
-  const uint8_t status =
-      sampler_.Start(start.items, start.period_us, start.stop_on_full, epoch_.load());
+  uint8_t status = kStatusOk;
+  if (start.append)
+  {
+    status = sampler_.Stage(start.items, true);
+    if (status == kStatusOk)
+    {
+      status = sampler_.StartStaged(start.period_us, start.stop_on_full, epoch_.load());
+    }
+  }
+  else
+  {
+    status =
+        sampler_.Start(start.items, start.period_us, start.stop_on_full, epoch_.load());
+  }
   if (status == kStatusOk)
   {
     compact_frames_ = start.compact;
@@ -371,9 +391,11 @@ bool DapVendor::CmdSubCtrl(const uint8_t* req, uint16_t len, uint8_t* resp, uint
   {
     case SubCtrlOp::STOP:
       sampler_.Stop();
+      sampler_.ClearStaged();
       return Reply(resp, kStatusOk, out);
     case SubCtrlOp::CLEAR:
       sampler_.ClearFrames();
+      sampler_.ClearStaged();
       return Reply(resp, kStatusOk, out);
   }
   return Reply(resp, kStatusArg, out);

@@ -40,6 +40,25 @@ constexpr uint32_t kAbortClearAll = LibXR::Debug::SwdProtocol::DP_ABORT_STKCMPCL
 static_assert(kAbortClearAll == 0x1EU, "ABORT clear-all flags");
 
 uint8_t SizeCode(uint8_t size) { return (size == 1U) ? 0U : (size == 2U) ? 1U : 2U; }
+
+void StoreLaneValue(uint8_t size, uint32_t addr, uint32_t word, uint8_t* dst)
+{
+  if (size == 4U)
+  {
+    std::memcpy(dst, &word, 4);
+    return;
+  }
+  const uint32_t shifted = word >> ((addr & 3U) * 8U);
+  if (size == 1U)
+  {
+    dst[0] = static_cast<uint8_t>(shifted);
+  }
+  else
+  {
+    const uint16_t h = static_cast<uint16_t>(shifted);
+    std::memcpy(dst, &h, 2);
+  }
+}
 }  // namespace
 
 bool MemAp::TxnOk(LibXR::ErrorCode ec, const Ack& ack)
@@ -80,6 +99,7 @@ bool MemAp::Resync()
 
 void MemAp::ResetCache(bool reuse_csw)
 {
+  ++csw_epoch_;
   reuse_csw = reuse_csw && !failed_since_reset_;
   failed_since_reset_ = false;
   uint8_t kept = 0U;
@@ -90,7 +110,9 @@ void MemAp::ResetCache(bool reuse_csw)
       if (ap_[i].valid)
       {
         ap_[kept] = ap_[i];
-        ap_[kept++].written = false;
+        ap_[kept].written = false;
+        ap_[kept].tar_valid = false;
+        ++kept;
       }
     }
   }
@@ -115,6 +137,7 @@ MemAp::ApState* MemAp::EnsureAp(uint8_t ap)
   st->ap = ap;
   st->valid = ReadCsw(ap, st->base_csw);
   st->written = false;
+  st->tar_valid = false;
   return st->valid ? st : nullptr;
 }
 
@@ -168,10 +191,15 @@ bool MemAp::SetSize(ApState& st, uint8_t size, bool increment)
   if (!TxnOk(swd_.SetSelectCached(static_cast<uint32_t>(st.ap) << 24, ack), ack))
   {
     st.written = false;
+    st.tar_valid = false;
     return false;
   }
   const uint32_t csw =
       (st.base_csw & ~kCswSizeAndInc) | SizeCode(size) | (increment ? 0x10U : 0U);
+  if (increment)
+  {
+    st.tar_valid = false;
+  }
   if (st.written && st.written_csw == csw)
   {
     return true;
@@ -179,6 +207,7 @@ bool MemAp::SetSize(ApState& st, uint8_t size, bool increment)
   if (!TxnOk(swd_.ApWriteTxn(kApCsw, csw, ack), ack))
   {
     st.written = false;
+    st.tar_valid = false;
     ClearSticky();
     return false;
   }
@@ -194,6 +223,7 @@ uint16_t MemAp::ReadWords(ApState& ap, uint32_t addr, uint16_t count, uint8_t* o
   {
     return 0U;
   }
+  ap.tar_valid = false;
   Ack ack = Ack::NO_ACK;
   uint32_t value = 0U;
   uint16_t confirmed = 0U;
@@ -207,6 +237,7 @@ uint16_t MemAp::ReadWords(ApState& ap, uint32_t addr, uint16_t count, uint8_t* o
       if (!TxnOk(swd_.ApReadPostedTxn(kApDrw, value, ack), ack))
       {
         ap.written = false;
+        ap.tar_valid = false;
         ClearSticky();
         return confirmed;
       }
@@ -220,26 +251,119 @@ uint16_t MemAp::ReadWords(ApState& ap, uint32_t addr, uint16_t count, uint8_t* o
     }
   }
   ap.written = false;
+  ap.tar_valid = false;
   ClearSticky();
   return confirmed;
 }
 
-bool MemAp::ReadWord(uint32_t addr, uint32_t& val)
+MemAp::DiscreteResult MemAp::ReadDiscrete(ApState& ap, uint8_t size, const SubItem* items,
+                                          const uint16_t* order, uint16_t count,
+                                          uint8_t* out)
+{
+  if (count == 0U || (size != 1U && size != 2U && size != 4U) || !SetSize(ap, size, false))
+  {
+    return {0U, (count == 0U) ? uint16_t{0U} : uint16_t{1U}};
+  }
+  Ack ack = Ack::NO_ACK;
+  uint32_t value = 0U;
+  uint16_t confirmed = 0U;
+  uint32_t prev_addr =
+      items[order[0]].item.base +
+      static_cast<uint32_t>(static_cast<int32_t>(items[order[0]].item.final_off));
+  if (TxnOk(swd_.ApWriteTxn(kApTar, prev_addr, ack), ack) &&
+      TxnOk(swd_.ApReadPostedTxn(kApDrw, value, ack), ack))
+  {
+    for (uint16_t k = 1U; k < count; ++k)
+    {
+      const uint32_t next_addr =
+          items[order[k]].item.base +
+          static_cast<uint32_t>(static_cast<int32_t>(items[order[k]].item.final_off));
+      if (!TxnOk(swd_.ApWriteTxn(kApTar, next_addr, ack), ack))
+      {
+        ap.written = false;
+        ap.tar_valid = false;
+        ClearSticky();
+        return {confirmed, static_cast<uint16_t>(confirmed + 1U)};
+      }
+      if (!TxnOk(swd_.ApReadPostedTxn(kApDrw, value, ack), ack))
+      {
+        // ApReadPostedTxn may fail after the target ACKed with a parity error, meaning item k
+        // was already posted on the bus; advance `done` past k so it is never re-read.
+        ap.written = false;
+        ap.tar_valid = false;
+        ClearSticky();
+        return {confirmed, static_cast<uint16_t>(confirmed + 2U)};
+      }
+      StoreLaneValue(size, prev_addr, value, out + confirmed * size);
+      prev_addr = next_addr;
+      ++confirmed;
+    }
+    if (TxnOk(swd_.DpReadRdbuffTxn(value, ack), ack))
+    {
+      StoreLaneValue(size, prev_addr, value, out + confirmed * size);
+      ap.written_tar = prev_addr;
+      ap.tar_valid = true;
+      const uint16_t total = static_cast<uint16_t>(confirmed + 1U);
+      return {total, total};
+    }
+  }
+  ap.written = false;
+  ap.tar_valid = false;
+  ClearSticky();
+  return {confirmed, static_cast<uint16_t>(confirmed + 1U)};
+}
+
+bool MemAp::ReadWord(ApState& ap, uint32_t addr, uint32_t& val)
 {
   Ack ack = Ack::NO_ACK;
-  const LibXR::ErrorCode TAR = swd_.ApWriteTxn(kApTar, addr, ack);
-  if (!TxnOk(TAR, ack))
+  const bool inc_off = ap.written && ((ap.written_csw & 0x30U) == 0U);
+  if (!(inc_off && ap.tar_valid && ap.written_tar == addr))
   {
-    ClearSticky();
-    return false;
+    const LibXR::ErrorCode TAR = swd_.ApWriteTxn(kApTar, addr, ack);
+    if (!TxnOk(TAR, ack))
+    {
+      ap.tar_valid = false;
+      ClearSticky();
+      return false;
+    }
+    ap.written_tar = addr;
+    ap.tar_valid = inc_off;
   }
   const LibXR::ErrorCode DRW = swd_.ApReadTxn(kApDrw, val, ack);
   if (!TxnOk(DRW, ack))
   {
+    ap.tar_valid = false;
     ClearSticky();
     return false;
   }
   return true;
+}
+
+bool MemAp::ReadSingleWordFast(ApState& ap, uint32_t addr, uint32_t& val)
+{
+  if (!ap.valid)
+  {
+    return false;
+  }
+  const uint32_t csw = (ap.base_csw & ~kCswSizeAndInc) | 2U;
+  if (!ap.written || ap.written_csw != csw)
+  {
+    if (!SetSize(ap, 4U, false))
+    {
+      return false;
+    }
+  }
+  else
+  {
+    Ack ack = Ack::NO_ACK;
+    if (!TxnOk(swd_.SetSelectCached(static_cast<uint32_t>(ap.ap) << 24, ack), ack))
+    {
+      ap.written = false;
+      ap.tar_valid = false;
+      return false;
+    }
+  }
+  return ReadWord(ap, addr, val);
 }
 
 bool MemAp::CheckCtrlStat()
@@ -263,8 +387,9 @@ bool MemAp::CheckCtrlStat()
   return true;
 }
 
-bool MemAp::WriteWord(uint32_t addr, uint32_t val)
+bool MemAp::WriteWord(ApState& ap, uint32_t addr, uint32_t val)
 {
+  ap.tar_valid = false;
   Ack ack = Ack::NO_ACK;
   const LibXR::ErrorCode TAR = swd_.ApWriteTxn(kApTar, addr, ack);
   if (!TxnOk(TAR, ack))
@@ -288,7 +413,7 @@ void MemAp::ClearSticky()
   (void)swd_.WriteAbortTxn(kAbortClearAll, ack);
 }
 
-bool MemAp::Resolve(const Item& it, uint32_t& addr, uint8_t& st)
+bool MemAp::Resolve(ApState& ap, const Item& it, uint32_t& addr, uint8_t& st)
 {
   uint32_t cur = it.base;
   for (uint8_t i = 0; i < it.n; ++i)
@@ -300,7 +425,7 @@ bool MemAp::Resolve(const Item& it, uint32_t& addr, uint8_t& st)
       return false;
     }
     uint32_t p = 0U;
-    if (!ReadWord(a, p))
+    if (!ReadWord(ap, a, p))
     {
       st = static_cast<uint8_t>(kItemSwdChain + i);
       return false;
@@ -332,14 +457,14 @@ uint8_t MemAp::ReadValue(ApState& ap, uint8_t size, uint32_t addr, uint8_t* out)
     return kItemSwdLast;
   }
   uint32_t v = 0U;
-  if (!ReadWord(addr, v))
+  if (!ReadWord(ap, addr, v))
   {
     return kItemSwdLast;
   }
   if (size == 8U)
   {
     uint32_t v2 = 0U;
-    if (!ReadWord(addr + 4U, v2))
+    if (!ReadWord(ap, addr + 4U, v2))
     {
       return kItemSwdLast;
     }
@@ -347,21 +472,7 @@ uint8_t MemAp::ReadValue(ApState& ap, uint8_t size, uint32_t addr, uint8_t* out)
     std::memcpy(out + 4, &v2, 4);
     return kItemOk;
   }
-  if (size == 4U)
-  {
-    std::memcpy(out, &v, 4);
-    return kItemOk;
-  }
-  const uint32_t shifted = v >> ((addr & 3U) * 8U);
-  if (size == 1U)
-  {
-    out[0] = static_cast<uint8_t>(shifted);
-  }
-  else
-  {
-    const uint16_t h = static_cast<uint16_t>(shifted);
-    std::memcpy(out, &h, 2);
-  }
+  StoreLaneValue(size, addr, v, out);
   return kItemOk;
 }
 
@@ -374,7 +485,7 @@ uint8_t MemAp::ReadItem(ApState& ap, const Item& it, uint8_t* out)
   }
   uint32_t addr = 0U;
   uint8_t st = kItemOk;
-  if (!Resolve(it, addr, st))
+  if (!Resolve(ap, it, addr, st))
   {
     return st;
   }
@@ -383,12 +494,14 @@ uint8_t MemAp::ReadItem(ApState& ap, const Item& it, uint8_t* out)
 
 uint8_t MemAp::Read(const Item& it, uint8_t* out)
 {
+  ++csw_epoch_;
   ApState* ap = EnsureAp(it.ap);
   return (ap == nullptr) ? kItemSwdLast : ReadItem(*ap, it, out);
 }
 
 uint8_t MemAp::Write(const Item& it, const uint8_t* value)
 {
+  ++csw_epoch_;
   ApState* ap = EnsureAp(it.ap);
   if (ap == nullptr || (it.n != 0U && !SetSize(*ap, 4U)))
   {
@@ -396,7 +509,7 @@ uint8_t MemAp::Write(const Item& it, const uint8_t* value)
   }
   uint32_t addr = 0U;
   uint8_t st = kItemOk;
-  if (!Resolve(it, addr, st))
+  if (!Resolve(*ap, it, addr, st))
   {
     return st;
   }
@@ -406,7 +519,7 @@ uint8_t MemAp::Write(const Item& it, const uint8_t* value)
     uint32_t hi = 0U;
     std::memcpy(&lo, value, 4);
     std::memcpy(&hi, value + 4, 4);
-    if (!SetSize(*ap, 4U) || !WriteWord(addr, lo) || !WriteWord(addr + 4U, hi))
+    if (!SetSize(*ap, 4U) || !WriteWord(*ap, addr, lo) || !WriteWord(*ap, addr + 4U, hi))
     {
       return kItemSwdLast;
     }
@@ -432,7 +545,7 @@ uint8_t MemAp::Write(const Item& it, const uint8_t* value)
   {
     word = static_cast<uint32_t>(value[0]) << lane;
   }
-  return WriteWord(addr, word) ? kItemOk : kItemSwdLast;
+  return WriteWord(*ap, addr, word) ? kItemOk : kItemSwdLast;
 }
 
 }  // namespace XrDap::Vendor
