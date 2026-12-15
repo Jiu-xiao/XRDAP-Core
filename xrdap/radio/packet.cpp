@@ -20,7 +20,7 @@ void PutHeader(uint8_t* out, uint8_t kind, uint8_t sequence, uint8_t index, uint
   out[5] = static_cast<uint8_t>(total >> 8);
 }
 
-uint16_t FragmentLength(uint16_t total, uint8_t fragment, uint8_t index)
+uint16_t FragmentLength(uint16_t total, uint16_t fragment, uint8_t index)
 {
   const uint32_t offset = static_cast<uint32_t>(index) * fragment;
   if (offset >= total)
@@ -33,7 +33,7 @@ uint16_t FragmentLength(uint16_t total, uint8_t fragment, uint8_t index)
 
 }  // namespace
 
-uint8_t FragmentCount(uint16_t total, uint8_t fragment)
+uint8_t FragmentCount(uint16_t total, uint16_t fragment)
 {
   if (total == 0U)
   {
@@ -42,16 +42,16 @@ uint8_t FragmentCount(uint16_t total, uint8_t fragment)
   return static_cast<uint8_t>((total + fragment - 1U) / fragment);
 }
 
-uint8_t BuildFragment(uint8_t kind, uint8_t sequence, const uint8_t* message,
-                      uint16_t total, uint8_t fragment, uint8_t index, uint8_t* out)
+uint16_t BuildFragment(uint8_t kind, uint8_t sequence, const uint8_t* message,
+                       uint16_t total, uint16_t fragment, uint8_t index, uint8_t* out)
 {
   const uint16_t length = FragmentLength(total, fragment, index);
   PutHeader(out, kind, sequence, index, FragmentCount(total, fragment), total);
   if (length != 0U)
   {
-    std::memcpy(out + kHeader, message + index * fragment, length);
+    std::memcpy(out + kHeader, message + static_cast<uint32_t>(index) * fragment, length);
   }
-  return static_cast<uint8_t>(kHeader + length);
+  return static_cast<uint16_t>(kHeader + length);
 }
 
 uint8_t BuildPing(uint8_t kind, uint8_t sequence, uint16_t session, uint8_t* out)
@@ -93,7 +93,7 @@ bool ParseChannel(const uint8_t* packet, int size, uint16_t& session, uint8_t& c
   return true;
 }
 
-Reassembler::Result Reassembler::Add(const uint8_t* packet, int size, uint8_t fragment)
+Reassembler::Result Reassembler::Add(const uint8_t* packet, int size, uint16_t fragment)
 {
   if (size < kHeader || fragment == 0U)
   {
@@ -130,7 +130,8 @@ Reassembler::Result Reassembler::Add(const uint8_t* packet, int size, uint8_t fr
   }
   if (length != 0U)
   {
-    std::memcpy(buffer_ + index * fragment, packet + kHeader, length);
+    std::memcpy(buffer_ + static_cast<uint32_t>(index) * fragment, packet + kHeader,
+                length);
   }
   mask_ = static_cast<uint16_t>(mask_ | 1U << index);
   if (mask_ != static_cast<uint16_t>((1U << count) - 1U))

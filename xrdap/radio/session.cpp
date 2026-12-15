@@ -32,7 +32,8 @@ bool RemoteLease::OnCommand(uint32_t now_us)
 
 RemoteLease::Event RemoteLease::Tick(uint32_t now_us)
 {
-  if (session_ == 0U || now_us - heard_us_ < kLeaseUs)
+  if (session_ == 0U ||
+      static_cast<int32_t>(now_us - heard_us_) < static_cast<int32_t>(kLeaseUs))
   {
     return Event::NONE;
   }
@@ -81,12 +82,12 @@ HostSession::Action HostSession::Tick(uint32_t now_us)
   {
     return Action::NONE;
   }
-  if (now_us - command_us_ >= kHostIdleUs)
+  if (static_cast<int32_t>(now_us - command_us_) >= static_cast<int32_t>(kHostIdleUs))
   {
     session_ = 0;  // H3
     return Action::END;
   }
-  if (now_us - sent_us_ >= kHeartbeatUs)
+  if (static_cast<int32_t>(now_us - sent_us_) >= static_cast<int32_t>(kHeartbeatUs))
   {
     sent_us_ = now_us;  // H2
     return Action::HEARTBEAT;

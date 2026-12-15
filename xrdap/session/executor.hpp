@@ -116,10 +116,10 @@ class Executor
   /// @note 只由执行上下文（平台的 DAP 线程，或单循环的主循环）循环调用 / Called in a loop
   ///       by the execution context only (the platform's DAP thread, or the single main
   ///       loop).
-  void Run(Vendor::TickTimer& timer, uint32_t wait_ms)
+  void Run(Vendor::TickTimer& timer, uint32_t wait_ms, bool allow_usb_step = true)
   {
     bool worked = false;
-    if (dap_.WaitForWork(0U) == LibXR::ErrorCode::OK)
+    if (allow_usb_step && dap_.WaitForWork(0U) == LibXR::ErrorCode::OK)
     {
       Scope scope(*this, Transport::USB);
       (void)dap_.Step(0U);
@@ -138,7 +138,7 @@ class Executor
       (void)vendor_.Sample(timer);
       worked = true;
     }
-    if (!worked && pending_.load(std::memory_order_acquire) == 0U)
+    if (wait_ms != 0U && !worked && pending_.load(std::memory_order_acquire) == 0U)
     {
       // 只有在等的时候节拍中断才需要叫醒：先声明在等，再看一遍有没有事，没有才等。中断先
       // 加计数、再读 waiting_；这里先写 waiting_、再读计数，seq_cst 的全序保证至少一边看
@@ -149,10 +149,21 @@ class Executor
       waiting_.store(1U, std::memory_order_seq_cst);
       if (!vendor_.SampleDue() && pending_.load(std::memory_order_seq_cst) == 0U)
       {
-        (void)dap_.WaitForWork(wait_ms);
+        (void)dap_.WaitForWork(wait_ms, !allow_usb_step);
       }
       waiting_.store(0U, std::memory_order_seq_cst);
     }
+  }
+
+  /// @brief 异步转发的路径直接记下活动（状态灯等）/ Record activity for async
+  ///        forwarded commands (LED, etc.).
+  void ObserveActivity(Transport t, const uint8_t* req, uint16_t len)
+  {
+    if (req == nullptr || len == 0U)
+    {
+      return;
+    }
+    Ran(t, req, len, static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()));
   }
 
   /// @brief 别的链路：把一条命令交给执行上下文，等它执行完 / Other links: hand a command

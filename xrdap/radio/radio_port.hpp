@@ -74,9 +74,10 @@ class RadioPort
   /// 发出一包：上一包还在发射时等它发完，新包紧接着发，中间不回接收 / Send one packet:
   /// wait while the previous one is on air, then send right after it without receiving in
   /// between.
-  void Transmit(const uint8_t* packet, uint8_t size)
+  void Transmit(const uint8_t* packet, uint16_t size)
   {
-    while (radio_.Send(packet, size) == LibXR::ErrorCode::BUSY)
+    while (radio_.Send(packet, static_cast<decltype(radio_.MaxPayload())>(size)) ==
+           LibXR::ErrorCode::BUSY)
     {
     }
   }
@@ -92,7 +93,7 @@ class RadioPort
 
   void SendMessage(uint8_t kind, uint8_t sequence, const uint8_t* data, uint16_t size)
   {
-    const uint8_t fragment = Fragment();
+    const uint16_t fragment = Fragment();
     const uint8_t count = FragmentCount(size, fragment);
     for (uint8_t i = 0; i < count; ++i)
     {
@@ -156,8 +157,10 @@ class RadioPort
 
   /// 主机发出的下一个序号 / The next sequence the host sends.
   uint8_t NextSequence() { return ++host_sequence_; }
+  /// 主机发出的下一条命令/控制请求序号 / The next command/control sequence.
+  uint8_t NextCommandSequence() { return ++cmd_sequence_; }
 
-  uint8_t Fragment() const { return static_cast<uint8_t>(radio_.MaxPayload() - kHeader); }
+  uint16_t Fragment() const { return static_cast<uint16_t>(radio_.MaxPayload() - kHeader); }
   uint8_t Channel() const { return channel_; }
 
   /// 按设置在用无线 / The radio is in use according to the settings.
@@ -168,6 +171,7 @@ class RadioPort
   void SetPairing(bool pairing) { pairing_ = pairing; }
 
   RadioT& Radio() { return radio_; }
+  const RadioT& Radio() const { return radio_; }
   uint8_t* Tx() { return tx_; }
   uint8_t* Rx() { return rx_; }
 
@@ -188,14 +192,17 @@ class RadioPort
   static constexpr uint32_t kPingBudgetUs = 30'000;
 
  private:
+  static constexpr uint16_t kBufSize = RadioMaxPayload<RadioT>::value;
+
   RadioT& radio_;
   LinkParams params_{};
   uint8_t channel_ = kControlChannel;  // 射频现在所在的信道 / the channel the radio is on
   uint8_t host_sequence_ = 0;
+  uint8_t cmd_sequence_ = 0;
   bool running_ = false;
   bool pairing_ = false;
-  uint8_t tx_[256] = {};
-  uint8_t rx_[256] = {};
+  uint8_t tx_[kBufSize] = {};
+  uint8_t rx_[kBufSize] = {};
 };
 
 }  // namespace XrDap::Radio

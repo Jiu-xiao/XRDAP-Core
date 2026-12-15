@@ -29,9 +29,14 @@ namespace XrDap::Radio
 
 /// @brief 远端一侧 / The remote side.
 /// @tparam ExecT 命令执行器（Executor<DapT>）/ Command executor (Executor<DapT>).
-template <typename RadioT, typename ExecT>
+/// @tparam WindowSize 应答缓存与发送窗口深度（1 = 原停等行为）/ Answer cache & TX
+///         window depth (1 = legacy stop-and-wait).
+template <typename RadioT, typename ExecT, uint8_t WindowSize = 1>
 class RemoteLink
 {
+  static_assert(WindowSize >= 1U && WindowSize <= 8U,
+                "WindowSize must be between 1 and 8");
+
  public:
   /// 应答发出后要做的事（等着的设置变更）/ What to do once an answer is out (a pending
   /// settings change).
@@ -45,9 +50,25 @@ class RemoteLink
   /// 主循环每轮调用 / Call every round of the main loop.
   void Serve()
   {
-    if (PumpAnswer())
+    const bool tx_busy = PumpAnswer();
+    if constexpr (WindowSize == 1U)
     {
-      return;
+      if (tx_busy)
+      {
+        return;
+      }
+    }
+    else
+    {
+      // WindowSize > 1 时，只要当前包已交给底层发射（answer_index_ >= answer_count_）、
+      // 没有挂起的控制应用回调、且发送队列未满、下一个缓存槽没被发射占用，就继续收下一条
+      // 命令并与空中发射重叠执行 SWD。
+      if ((answering_ && (answer_index_ < answer_count_ || done_pending_)) ||
+          tx_q_count_ >= WindowSize || SlotBusyForTx(cache_next_))
+      {
+        return;
+      }
+      (void)tx_busy;
     }
     RadioT& radio = port_.Radio();
     uint8_t* const rx = port_.Rx();
@@ -71,6 +92,7 @@ class RemoteLink
     const uint8_t sequence = rx[1];
     if (rx[0] == kChannel)
     {
+      FinishAnswer();
       ChangeChannel(n, sequence, now);
       return;
     }
@@ -79,7 +101,7 @@ class RemoteLink
       AnswerPing(n, sequence, now);
       return;
     }
-    const bool control = rx[0] == kControl;
+    const bool control = rx[0] == kCommand ? false : (rx[0] == kControl);
     if ((rx[0] != kCommand && !control) || !lease_.OnCommand(now))  // R5
     {
       return;
@@ -88,25 +110,36 @@ class RemoteLink
     {
       return;
     }
-    if (cache_.Has(commands_.Sequence()))
+    const uint8_t cmd_seq = commands_.Sequence();
+    const int cached_idx = FindCached(cmd_seq);
+    if (cached_idx >= 0)
     {
       // 主机没收到应答：重发缓存，不再执行一次。 / The host did not get the answer:
       // send it again instead of executing twice.
       ++duplicates_;
-      StartAnswer(commands_.Sequence());
+      EnqueueAnswer(static_cast<uint8_t>(cached_idx));
+      (void)PumpAnswer();
+      return;
+    }
+    if (WindowSize > 1U && has_expected_seq_ && cmd_seq != expected_seq_)
+    {
+      // 窗口内前面的命令可能丢包了，不越序执行后续 SWD 命令；主机很快会按序重发。
+      // Do not execute an out-of-order command ahead of a lost packet in the window.
       return;
     }
     radio.PrepareSend();  // 切到 FS 与执行重叠 / the switch to FS overlaps the execution
+    const uint8_t slot_idx = cache_next_;
+    AnswerSlot& slot = cache_[slot_idx];
     executing_ = true;
     uint16_t size = 0;
     if (control)
     {
-      exec_.ControlHere(command_, commands_.Size(), answer_, sizeof(answer_), size);
+      exec_.ControlHere(command_, commands_.Size(), slot.data, sizeof(slot.data), size);
     }
     else
     {
-      exec_.ExecuteHere(Transport::RADIO, command_, commands_.Size(), answer_,
-                        sizeof(answer_), size);
+      exec_.ExecuteHere(Transport::RADIO, command_, commands_.Size(), slot.data,
+                        sizeof(slot.data), size);
     }
     executing_ = false;
     // 执行时听不到主机，这段时间不算它沉默：长命令执行完，主机还在等应答（R3）。 /
@@ -114,17 +147,23 @@ class RemoteLink
     // long command the host is still waiting for the answer (R3).
     heard_host_us_ = NowUs();
     (void)lease_.OnCommand(heard_host_us_);
-    answer_size_ = size;
-    cache_.Store(commands_.Sequence());
-    StartAnswer(commands_.Sequence());
+    slot.seq = cmd_seq;
+    slot.size = size;
+    slot.valid = true;
+    cache_next_ = static_cast<uint8_t>((slot_idx + 1U) % WindowSize);
+    expected_seq_ = static_cast<uint8_t>(cmd_seq + 1U);
+    has_expected_seq_ = true;
+    EnqueueAnswer(slot_idx);
+    (void)PumpAnswer();
   }
 
   /// 重启或停用射频前，先发完还在路上的应答 / Before the radio restarts or stops, an
   /// answer still on its way is finished.
   void FinishAnswer()
   {
-    while (PumpAnswer())
+    while (PumpAnswer() || tx_q_count_ > 0U || port_.Radio().Sending())
     {
+      port_.Radio().Poll();
     }
   }
 
@@ -136,7 +175,11 @@ class RemoteLink
       EndSession();
     }
     commands_.Reset();
-    cache_.Clear();
+    ClearCache();
+    has_expected_seq_ = false;
+    answering_ = false;
+    tx_q_head_ = 0U;
+    tx_q_count_ = 0U;
   }
 
   /// 应答发出后再调用 AnswerDone / Call AnswerDone once the answer is out.
@@ -145,6 +188,7 @@ class RemoteLink
   /// 正在执行一条经无线来的请求 / A request from the radio is being executed.
   bool Executing() const { return executing_; }
   bool Answering() const { return answering_; }
+  bool HasQueuedAnswer() const { return tx_q_count_ > 0U; }
   /// 会话打开（对方经无线在用本探针）/ A session is open (the peer drives this probe over
   /// the radio).
   bool Active() const { return lease_.Active(); }
@@ -164,7 +208,11 @@ class RemoteLink
   void EndSession()
   {
     commands_.Reset();
-    cache_.Clear();
+    ClearCache();
+    has_expected_seq_ = false;
+    answering_ = false;
+    tx_q_head_ = 0U;
+    tx_q_count_ = 0U;
     exec_.LinkLost(Transport::RADIO);
     port_.TuneTo(kControlChannel);
   }
@@ -191,6 +239,19 @@ class RemoteLink
     {
       return;
     }
+    const bool same_session = (session != 0U && session == lease_.Session());
+    if (same_session)
+    {
+      FinishAnswer();
+    }
+    else
+    {
+      port_.FinishSending();
+      answering_ = false;
+      tx_q_head_ = 0U;
+      tx_q_count_ = 0U;
+    }
+    has_expected_seq_ = false;
     const bool changed = lease_.OnPing(session, now) != RemoteLease::Event::NONE;
     // 先在 PING 来的信道上应答，再结束会话（结束时回 F）。 / Answer on the channel the
     // PING came on first, then end the session (which returns to F).
@@ -250,53 +311,134 @@ class RemoteLink
            result == Reassembler::Result::DUPLICATE;
   }
 
-  void StartAnswer(uint8_t sequence)
+  int FindCached(uint8_t seq) const
   {
-    answer_sequence_ = sequence;
-    answer_index_ = 0;
-    answer_packet_ = 0;
-    answer_count_ = FragmentCount(answer_size_, port_.Fragment());
-    answering_ = true;
+    for (uint8_t i = 0U; i < WindowSize; ++i)
+    {
+      if (cache_[i].valid && cache_[i].seq == seq)
+      {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
   }
 
-  // 推进应答：上一包发完就发下一包，中间不回接收；全部发出后做等着的事。返回 true 表示
-  // 还没发完。 / Advance the answer: send the next packet once the previous one is out,
-  // without receiving in between; when all are out, do what was waiting. Returns true
-  // while the answer is not finished.
-  bool PumpAnswer()
+  void ClearCache()
   {
-    if (!answering_)
+    for (uint8_t i = 0U; i < WindowSize; ++i)
     {
-      return false;
+      cache_[i].valid = false;
     }
-    RadioT& radio = port_.Radio();
-    if (answer_index_ < answer_count_)
+    cache_next_ = 0U;
+  }
+
+  bool SlotBusyForTx(uint8_t slot_idx) const
+  {
+    if (answering_ && answer_slot_ == slot_idx)
     {
-      if (answer_packet_ == 0U)
-      {
-        answer_packet_ = BuildFragment(kAnswer, answer_sequence_, answer_, answer_size_,
-                                       port_.Fragment(), answer_index_, port_.Tx());
-      }
-      if (radio.Send(port_.Tx(), answer_packet_) != LibXR::ErrorCode::BUSY)
-      {
-        answer_packet_ = 0;
-        ++answer_index_;
-      }
       return true;
     }
-    if (radio.Sending())
+    for (uint8_t i = 0U; i < tx_q_count_; ++i)
     {
-      radio.Poll();
-      return true;
-    }
-    answering_ = false;
-    if (done_pending_)
-    {
-      done_pending_ = false;
-      answer_done_(ctx_);
+      const uint8_t q_pos = static_cast<uint8_t>((tx_q_head_ + i) % WindowSize);
+      if (tx_q_[q_pos] == slot_idx)
+      {
+        return true;
+      }
     }
     return false;
   }
+
+  void EnqueueAnswer(uint8_t slot_idx)
+  {
+    if (answering_ && answer_slot_ == slot_idx && answer_index_ == 0U)
+    {
+      return;
+    }
+    for (uint8_t i = 0U; i < tx_q_count_; ++i)
+    {
+      const uint8_t q_pos = static_cast<uint8_t>((tx_q_head_ + i) % WindowSize);
+      if (tx_q_[q_pos] == slot_idx)
+      {
+        return;
+      }
+    }
+    if (tx_q_count_ < WindowSize)
+    {
+      const uint8_t tail = static_cast<uint8_t>((tx_q_head_ + tx_q_count_) % WindowSize);
+      tx_q_[tail] = slot_idx;
+      ++tx_q_count_;
+    }
+  }
+
+  void StartAnswer(uint8_t slot_idx)
+  {
+    answer_slot_ = slot_idx;
+    answer_index_ = 0;
+    answer_packet_ = 0;
+    answer_count_ = FragmentCount(cache_[slot_idx].size, port_.Fragment());
+    answering_ = true;
+  }
+
+  // 推进应答：上一包发完就发下一包，中间不回接收；全部发出后从队列取下一条或做等着的事。
+  // 返回 true 表示当前还有未发出或正在发射的数据。
+  bool PumpAnswer()
+  {
+    RadioT& radio = port_.Radio();
+    while (true)
+    {
+      if (!answering_)
+      {
+        if (tx_q_count_ == 0U)
+        {
+          return false;
+        }
+        const uint8_t slot_idx = tx_q_[tx_q_head_];
+        tx_q_head_ = static_cast<uint8_t>((tx_q_head_ + 1U) % WindowSize);
+        --tx_q_count_;
+        StartAnswer(slot_idx);
+      }
+      if (answer_index_ < answer_count_)
+      {
+        const AnswerSlot& slot = cache_[answer_slot_];
+        if (answer_packet_ == 0U)
+        {
+          answer_packet_ = BuildFragment(kAnswer, slot.seq, slot.data, slot.size,
+                                         port_.Fragment(), answer_index_, port_.Tx());
+        }
+        if (radio.Send(port_.Tx(),
+                       static_cast<decltype(radio.MaxPayload())>(answer_packet_)) !=
+            LibXR::ErrorCode::BUSY)
+        {
+          answer_packet_ = 0;
+          ++answer_index_;
+        }
+        return true;
+      }
+      if (radio.Sending())
+      {
+        radio.Poll();
+        if (radio.Sending())
+        {
+          return true;
+        }
+      }
+      answering_ = false;
+      if (done_pending_)
+      {
+        done_pending_ = false;
+        answer_done_(ctx_);
+      }
+    }
+  }
+
+  struct AnswerSlot
+  {
+    uint8_t seq = 0;
+    uint16_t size = 0;
+    bool valid = false;
+    uint8_t data[kMaxMessage] = {};
+  };
 
   RadioPort<RadioT>& port_;
   ExecT& exec_;
@@ -304,22 +446,27 @@ class RemoteLink
   void* ctx_;
 
   uint8_t command_[kMaxMessage] = {};
-  uint8_t answer_[kMaxMessage] = {};
-  uint16_t answer_size_ = 0;
+  AnswerSlot cache_[WindowSize]{};
+  uint8_t cache_next_ = 0U;
+  uint8_t tx_q_[WindowSize]{};
+  uint8_t tx_q_head_ = 0U;
+  uint8_t tx_q_count_ = 0U;
+  bool has_expected_seq_ = false;
+  uint8_t expected_seq_ = 0U;
+
   Reassembler commands_{command_, sizeof(command_)};
   RemoteLease lease_;
-  AnswerCache cache_;
   uint32_t heard_host_us_ = 0;  // 上一个主机的包 / last packet from the host
   uint32_t duplicates_ = 0;
   bool executing_ = false;
   bool done_pending_ = false;
   bool answering_ = false;
-  uint8_t answer_sequence_ = 0;
+  uint8_t answer_slot_ = 0;
   uint8_t answer_index_ = 0;
   uint8_t answer_count_ = 0;
   // Tx() 里待发的应答包长，0 为还没生成。 / Size of the answer packet waiting in Tx(), 0
   // before it is built.
-  uint8_t answer_packet_ = 0;
+  uint16_t answer_packet_ = 0;
 };
 
 }  // namespace XrDap::Radio

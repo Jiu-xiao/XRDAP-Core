@@ -15,6 +15,7 @@
 // the wait runs out.
 
 #include <cstdint>
+#include <cstring>
 
 #include "xrdap/protocol/dap_cmd.hpp"
 #include "xrdap/radio/channel_picker.hpp"
@@ -28,10 +29,17 @@ namespace XrDap::Radio
 {
 
 /// @brief 主机一侧 / The host side.
-template <typename RadioT>
+/// @tparam WindowSize 流水线在途命令窗口深度（1 = 原同步停等）/ Pipelined in-flight
+///         command window depth (1 = legacy synchronous stop-and-wait).
+template <typename RadioT, uint8_t WindowSize = 1>
 class HostLink
 {
+  static_assert(WindowSize >= 1U && WindowSize <= 8U,
+                "WindowSize must be between 1 and 8");
+
  public:
+  using SubmitRespFn = bool (*)(void* ctx, uint32_t epoch, const uint8_t* resp,
+                                uint16_t len);
   /// 主机的计数，从启动起累计 / The host's counters since start.
   struct Stats
   {
@@ -116,6 +124,10 @@ class HostLink
   /// heartbeat and the idle end (H2, H3).
   void Serve(uint32_t now)
   {
+    if (pipe_count_ > 0U)
+    {
+      return;
+    }
     switch (session_.Tick(now))
     {
       case HostSession::Action::HEARTBEAT:  // H2
@@ -137,9 +149,340 @@ class HostLink
     }
   }
 
+  bool HasPipelineRoom() const
+  {
+    if constexpr (WindowSize <= 1U)
+    {
+      return false;
+    }
+    else
+    {
+      return pipe_count_ < WindowSize;
+    }
+  }
+
+  uint8_t InFlight() const { return pipe_count_; }
+
+  bool HasPendingTx() const
+  {
+    for (uint8_t off = 0U; off < pipe_count_; ++off)
+    {
+      if (slots_[(pipe_head_ + off) % WindowSize].state == PipeSlot::State::PENDING_TX)
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// @brief 异步入队一条待转发命令，不等应答 / Enqueue one command asynchronously.
+  bool EnqueueAsync(const uint8_t* req, uint16_t len, uint32_t epoch,
+                    SubmitRespFn submit_fn, void* ctx)
+  {
+    if constexpr (WindowSize <= 1U)
+    {
+      (void)req;
+      (void)len;
+      (void)epoch;
+      (void)submit_fn;
+      (void)ctx;
+      return false;
+    }
+    else
+    {
+      if (!port_.Running() || req == nullptr || len == 0U || len > kMaxMessage ||
+          pipe_count_ >= WindowSize)
+      {
+        return false;
+      }
+      const uint32_t hz = SwjClockHz(req, len);
+      if (hz != 0U)
+      {
+        swd_hz_ = hz;
+      }
+      if (pipe_count_ == 0U)
+      {
+        if (!ReachPeer())
+        {
+          peer_lost_ = true;
+          uint8_t fail_resp[2] = {};
+          const uint16_t flen = Fail(req, fail_resp, sizeof(fail_resp));
+          if (submit_fn != nullptr)
+          {
+            (void)submit_fn(ctx, epoch, fail_resp, flen);
+          }
+          return false;
+        }
+      }
+      else
+      {
+        (void)session_.OnCommand(NowUs());
+      }
+      const uint32_t now = NowUs();
+      PipeSlot& slot = slots_[pipe_tail_];
+      slot.state = PipeSlot::State::PENDING_TX;
+      slot.seq = port_.NextCommandSequence();
+      slot.epoch = epoch;
+      slot.req_len = len;
+      std::memcpy(slot.req, req, len);
+      slot.resp_len = 0U;
+      slot.begin_us = now;
+      slot.sent_us = now;
+      slot.execution_us = ExecutionUs(req, len, swd_hz_);
+      slot.wait_us = kPipeBaseWaitUs + slot.execution_us;
+      slot.sends = 0U;
+      slot.tx_frag = 0U;
+      slot.tx_count = FragmentCount(len, port_.Fragment());
+      slot.deaf_reset = false;
+      slot.reassembler.Reset();
+      pipe_tail_ = static_cast<uint8_t>((pipe_tail_ + 1U) % WindowSize);
+      ++pipe_count_;
+      ++stats_.commands;
+      return true;
+    }
+  }
+
+  /// @brief 推进异步流水线：收包、按序提交应答、超时重传、非阻塞发包 / Advance pipeline.
+  bool PollPipeline(uint32_t now, SubmitRespFn submit_fn, void* ctx)
+  {
+    if constexpr (WindowSize <= 1U)
+    {
+      (void)now;
+      (void)submit_fn;
+      (void)ctx;
+      return false;
+    }
+    else
+    {
+      bool progressed = false;
+      RadioT& radio = port_.Radio();
+      uint8_t* const rx = port_.Rx();
+
+      // Step A: Drain RX
+      while (true)
+      {
+        radio.Poll();
+        const int n = radio.Receive(rx);
+        if (n == 0)
+        {
+          break;
+        }
+        progressed = true;
+        now = NowUs();
+        heard_peer_us_ = now;
+        if (n < kHeader || rx[0] != kAnswer)
+        {
+          continue;
+        }
+        const uint8_t seq = rx[1];
+        for (uint8_t off = 0U; off < pipe_count_; ++off)
+        {
+          PipeSlot& slot = slots_[(pipe_head_ + off) % WindowSize];
+          if (slot.seq == seq && slot.state != PipeSlot::State::DONE)
+          {
+            const auto res = slot.reassembler.Add(rx, n, port_.Fragment());
+            if (res == Reassembler::Result::COMPLETE)
+            {
+              slot.resp_len = slot.reassembler.Size();
+              slot.state = PipeSlot::State::DONE;
+              if (slot.sends > 1U)
+              {
+                stats_.retries += slot.sends - 1U;
+              }
+              const uint32_t rtt = now - slot.begin_us;
+              stats_.last_rtt_us = rtt;
+              if (rtt > stats_.max_rtt_us)
+              {
+                stats_.max_rtt_us = rtt;
+              }
+              channels_.NoteExchange(slot.sends > 1U);
+              session_.OnSent(now);
+            }
+            else if (res == Reassembler::Result::INCOMPLETE)
+            {
+              slot.sent_us = now;
+              slot.wait_us = kPacketWaitUs;
+            }
+            break;
+          }
+        }
+      }
+
+      // Step B: In-order FIFO delivery to USB
+      while (pipe_count_ > 0U && slots_[pipe_head_].state == PipeSlot::State::DONE)
+      {
+        PipeSlot& head = slots_[pipe_head_];
+        if (submit_fn != nullptr && !submit_fn(ctx, head.epoch, head.resp, head.resp_len))
+        {
+          break;
+        }
+        head.state = PipeSlot::State::FREE;
+        pipe_head_ = static_cast<uint8_t>((pipe_head_ + 1U) % WindowSize);
+        --pipe_count_;
+        progressed = true;
+        now = NowUs();
+        if (pipe_count_ > 0U &&
+            slots_[pipe_head_].state == PipeSlot::State::IN_FLIGHT &&
+            slots_[pipe_head_].sends == 1U)
+        {
+          slots_[pipe_head_].sent_us = now;
+        }
+      }
+      if (pipe_count_ == 0U && channels_.TakeReselect() && !channels_.Reselect())
+      {
+        peer_lost_ = true;
+      }
+
+      // Step C: Head-of-line timeout & retransmit
+      if (pipe_count_ > 0U && slots_[pipe_head_].state == PipeSlot::State::IN_FLIGHT)
+      {
+        now = NowUs();
+        PipeSlot& oldest = slots_[pipe_head_];
+        const uint32_t budget = kBudgetUs + oldest.execution_us;
+        if (now - oldest.begin_us >= budget)
+        {
+          peer_lost_ = true;
+          channels_.NoteExchange(true);
+          for (uint8_t off = 0U; off < pipe_count_; ++off)
+          {
+            PipeSlot& s = slots_[(pipe_head_ + off) % WindowSize];
+            if (s.state != PipeSlot::State::DONE)
+            {
+              if (s.sends > 1U)
+              {
+                stats_.retries += s.sends - 1U;
+              }
+              ++stats_.failures;
+              s.resp_len = Fail(s.req, s.resp, sizeof(s.resp));
+              s.state = PipeSlot::State::DONE;
+            }
+          }
+          progressed = true;
+        }
+        else if (now - oldest.sent_us >= oldest.wait_us)
+        {
+          if (!oldest.deaf_reset && oldest.sends >= kDeafSends &&
+              now - heard_peer_us_ >= kDeafUs)
+          {
+            oldest.deaf_reset = true;
+            port_.FinishSending();
+            if (port_.Channel() != kControlChannel &&
+                channels_.LockedChannel() == kNoChannel)
+            {
+              if (!channels_.Reselect())
+              {
+                peer_lost_ = true;
+              }
+              if (peer_lost_ && channels_.Rendezvous())
+              {
+                peer_lost_ = false;
+              }
+            }
+            else
+            {
+              port_.Restart();
+            }
+            heard_peer_us_ = NowUs();
+          }
+          oldest.wait_us =
+              oldest.wait_us * 2U < kMaxWaitUs ? oldest.wait_us * 2U : kMaxWaitUs;
+          for (uint8_t off = 0U; off < pipe_count_; ++off)
+          {
+            PipeSlot& s = slots_[(pipe_head_ + off) % WindowSize];
+            if (s.state != PipeSlot::State::DONE)
+            {
+              s.state = PipeSlot::State::PENDING_TX;
+              s.tx_frag = 0U;
+            }
+          }
+          progressed = true;
+        }
+      }
+
+      // Step D: Non-blocking TX pump
+      for (uint8_t off = 0U; off < pipe_count_; ++off)
+      {
+        PipeSlot& slot = slots_[(pipe_head_ + off) % WindowSize];
+        if (slot.state != PipeSlot::State::PENDING_TX)
+        {
+          continue;
+        }
+        radio.Poll();
+        if (radio.Sending())
+        {
+          break;
+        }
+        const uint16_t pkt_len =
+            BuildFragment(kCommand, slot.seq, slot.req, slot.req_len, port_.Fragment(),
+                          slot.tx_frag, port_.Tx());
+        if (radio.Send(port_.Tx(),
+                       static_cast<decltype(radio.MaxPayload())>(pkt_len)) !=
+            LibXR::ErrorCode::BUSY)
+        {
+          ++slot.tx_frag;
+          progressed = true;
+          if (slot.tx_frag >= slot.tx_count)
+          {
+            slot.state = PipeSlot::State::IN_FLIGHT;
+            ++slot.sends;
+            slot.sent_us = NowUs();
+            if (slot.sends == 1U)
+            {
+              slot.wait_us = kPipeBaseWaitUs + slot.execution_us;
+            }
+          }
+        }
+        break;
+      }
+
+      return progressed;
+    }
+  }
+
+  void DrainPipeline(SubmitRespFn submit_fn, void* ctx)
+  {
+    if constexpr (WindowSize <= 1U)
+    {
+      (void)submit_fn;
+      (void)ctx;
+      return;
+    }
+    else
+    {
+      uint32_t stall_start_us = NowUs();
+      while (pipe_count_ > 0U)
+      {
+        const uint32_t now = NowUs();
+        if (PollPipeline(now, submit_fn, ctx))
+        {
+          stall_start_us = now;
+        }
+        else if (slots_[pipe_head_].state == PipeSlot::State::DONE &&
+                 now - stall_start_us >= 100'000U)
+        {
+          while (pipe_count_ > 0U && slots_[pipe_head_].state == PipeSlot::State::DONE)
+          {
+            slots_[pipe_head_].state = PipeSlot::State::FREE;
+            pipe_head_ = static_cast<uint8_t>((pipe_head_ + 1U) % WindowSize);
+            --pipe_count_;
+          }
+          break;
+        }
+      }
+      port_.FinishSending();
+    }
+  }
+
   /// 结束会话，回到 F / End the session and return to F.
   void Reset()
   {
+    for (uint8_t i = 0U; i < WindowSize; ++i)
+    {
+      slots_[i].state = PipeSlot::State::FREE;
+    }
+    pipe_head_ = 0U;
+    pipe_tail_ = 0U;
+    pipe_count_ = 0U;
     peer_lost_ = false;
     if (session_.OnDisconnect())
     {
@@ -168,6 +511,7 @@ class HostLink
   // execution) has passed. Each answer packet that arrives extends the wait by
   // kPacketWaitUs, so a long answer is not cut off. A command sent again while the
   // remote still executes it is harmless: the remote answers it from its cache.
+  static constexpr uint32_t kPipeBaseWaitUs = 6'000;
   static constexpr uint32_t kMaxWaitUs = 200'000;
   static constexpr uint32_t kBudgetUs = 1'000'000;
   // 控制请求可能让远端保存设置，写 Flash 时它听不到也不应答。第一次等待要盖住这段时间，
@@ -219,7 +563,7 @@ class HostLink
     {
       return false;
     }
-    const uint8_t sequence = port_.NextSequence();
+    const uint8_t sequence = port_.NextCommandSequence();
     ++stats_.commands;
     const uint32_t budget = kBudgetUs + execution_us;
     Reassembler answers(resp, cap);
@@ -312,6 +656,36 @@ class HostLink
     port_.TuneTo(kControlChannel);
   }
 
+  static constexpr uint16_t kPipeBufSize = (WindowSize > 1U) ? kMaxMessage : 1U;
+
+  struct PipeSlot
+  {
+    enum class State : uint8_t
+    {
+      FREE = 0,
+      PENDING_TX,
+      IN_FLIGHT,
+      DONE,
+    };
+
+    State state = State::FREE;
+    uint8_t seq = 0;
+    uint32_t epoch = 0;
+    uint16_t req_len = 0;
+    uint16_t resp_len = 0;
+    uint32_t begin_us = 0;
+    uint32_t sent_us = 0;
+    uint32_t wait_us = 0;
+    uint32_t execution_us = 0;
+    uint32_t sends = 0;
+    uint8_t tx_frag = 0;
+    uint8_t tx_count = 0;
+    bool deaf_reset = false;
+    uint8_t req[kPipeBufSize] = {};
+    uint8_t resp[kPipeBufSize] = {};
+    Reassembler reassembler{resp, sizeof(resp)};
+  };
+
   RadioPort<RadioT>& port_;
   HostSession session_;
   ChannelPicker<RadioT> channels_;
@@ -319,6 +693,10 @@ class HostLink
   uint32_t heard_peer_us_ = 0;
   uint32_t swd_hz_ = kDefaultSwdHz;
   Stats stats_;
+  PipeSlot slots_[WindowSize]{};
+  uint8_t pipe_head_ = 0U;
+  uint8_t pipe_tail_ = 0U;
+  uint8_t pipe_count_ = 0U;
 };
 
 }  // namespace XrDap::Radio

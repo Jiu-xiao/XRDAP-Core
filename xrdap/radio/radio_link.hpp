@@ -63,10 +63,15 @@ namespace XrDap::Radio
 /// @brief 无线 DAP 会话 / DAP sessions over the radio.
 /// @tparam RadioT 收发器驱动（transceiver.hpp）/ Transceiver driver (transceiver.hpp).
 /// @tparam ExecT 命令执行器（Executor<DapT>）/ Command executor (Executor<DapT>).
-template <typename RadioT, typename ExecT>
+/// @tparam WindowSize 空中并发窗口大小（1 = 原停等）/ In-flight air window depth (1 = legacy).
+template <typename RadioT, typename ExecT, uint8_t WindowSize = 1>
 class RadioLink
 {
  public:
+  using TakeUsbFn = bool (*)(void* ctx, uint8_t* out, uint16_t cap, uint16_t& len,
+                             uint32_t& epoch);
+  using SubmitUsbFn = bool (*)(void* ctx, uint32_t epoch, const uint8_t* resp,
+                               uint16_t len);
   /// @param radio 收发器 / The transceiver.
   /// @param exec 执行器：远端经它执行命令，主机经它的转发钩子拿到 USB 命令 / The
   ///        executor: the remote executes commands through it, the host gets USB
@@ -88,6 +93,14 @@ class RadioLink
 
   RadioLink(const RadioLink&) = delete;
   RadioLink& operator=(const RadioLink&) = delete;
+
+  /// @brief 注册异步 USB 管道回调，仅在 WindowSize > 1 且处于主机无线会话时使用。
+  void SetUsbPipe(TakeUsbFn take, SubmitUsbFn submit, void* ctx)
+  {
+    usb_take_ = take;
+    usb_submit_ = submit;
+    usb_ctx_ = ctx;
+  }
 
   /// @brief 装上转发钩子并按设置启动 / Install the forwarder hook and start from the
   ///        settings.
@@ -128,16 +141,22 @@ class RadioLink
     {
       return false;
     }
-    const uint32_t now = NowUs();
     if (setting_ == RoleSetting::AUTO && session_local_ &&
-        now - last_usb_us_ >= kLocalSessionIdleUs)
+        NowUs() - last_usb_us_ >= kLocalSessionIdleUs)
     {
       session_local_ = false;
+    }
+    if constexpr (WindowSize > 1U)
+    {
+      if (PipelineActive() || host_.InFlight() > 0U)
+      {
+        PumpUsbPipeline();
+      }
     }
     switch (CurrentRole())
     {
       case Role::HOST:
-        host_.Serve(now);
+        host_.Serve(NowUs());
         break;
       case Role::REMOTE:
         remote_.Serve();
@@ -147,6 +166,32 @@ class RadioLink
         break;
     }
     return true;
+  }
+
+  bool PipelineActive() const
+  {
+    return WindowSize > 1U && usb_take_ != nullptr && port_.Running() &&
+           !port_.Pairing() &&
+           (setting_ == RoleSetting::HOST ||
+            (setting_ == RoleSetting::AUTO && session_wireless_));
+  }
+
+  uint8_t InFlight() const { return host_.InFlight(); }
+
+  bool PipelineHot() const
+  {
+    return port_.Running() && !port_.Pairing() && host_.HasPendingTx() &&
+           !port_.Radio().Sending();
+  }
+
+  bool Running() const { return port_.Running(); }
+  bool PairingActive() const { return pair_requested_ || port_.Pairing(); }
+  bool NeedsServiceNow() const
+  {
+    return pair_requested_ || port_.Pairing() || PipelineActive() ||
+           host_.InFlight() > 0U ||
+           (!port_.Radio().Sending() &&
+            (remote_.Answering() || remote_.HasQueuedAnswer()));
   }
 
   /// @brief 下一轮 Service() 开始配对 / Start pairing in the next Service().
@@ -219,6 +264,7 @@ class RadioLink
   // A wired session without a command for this long ends, and the probe serves the
   // radio again (a tool that quit without DAP_Disconnect).
   static constexpr uint32_t kLocalSessionIdleUs = 5'000'000;
+  static constexpr uint32_t kUsbSubmitTimeoutUs = 100'000U;
 
   static bool IsOwnOp(uint8_t op)
   {
@@ -239,6 +285,7 @@ class RadioLink
   // unpaired, LOCAL or in safe mode (R4: a remote session ends).
   void Apply()
   {
+    DrainUsbPipeline();
     ResetSessions();
     setting_ = settings_.role;
     if (role_override_pending_)
@@ -367,6 +414,7 @@ class RadioLink
 
   void StartPairing()
   {
+    DrainUsbPipeline();
     remote_.FinishAnswer();
     ResetSessions();
     remote_.Reset();
@@ -502,6 +550,7 @@ class RadioLink
         {
           return Reply(resp, op, Status::kNotPaired, cap);
         }
+        DrainUsbPipeline();
         uint16_t size = 0;
         const bool answered = host_.Forward(req + 1, static_cast<uint16_t>(len - 1U),
                                             resp, cap, size, true);
@@ -580,6 +629,88 @@ class RadioLink
     return sizeof(answer);
   }
 
+  void SubmitBlocking(uint32_t epoch, const uint8_t* resp, uint16_t len)
+  {
+    if (usb_submit_ == nullptr)
+    {
+      return;
+    }
+    const uint32_t deadline = NowUs() + kUsbSubmitTimeoutUs;
+    while (!usb_submit_(usb_ctx_, epoch, resp, len))
+    {
+      port_.Radio().Poll();
+      if (static_cast<int32_t>(NowUs() - deadline) >= 0)
+      {
+        break;
+      }
+    }
+  }
+
+  void DrainUsbPipeline()
+  {
+    if constexpr (WindowSize > 1U)
+    {
+      if (host_.InFlight() > 0U)
+      {
+        host_.DrainPipeline(usb_submit_, usb_ctx_);
+      }
+    }
+  }
+
+  void PumpUsbPipeline()
+  {
+    if constexpr (WindowSize <= 1U)
+    {
+      return;
+    }
+    else
+    {
+      if (host_.InFlight() > 0U)
+      {
+        (void)host_.PollPipeline(NowUs(), usb_submit_, usb_ctx_);
+      }
+      bool added = false;
+      while (PipelineActive() && host_.HasPipelineRoom())
+      {
+        uint16_t len = 0U;
+        uint32_t epoch = 0U;
+        if (!usb_take_(usb_ctx_, pipe_req_, sizeof(pipe_req_), len, epoch))
+        {
+          break;
+        }
+        last_usb_us_ = NowUs();
+        const bool is_info =
+            (setting_ == RoleSetting::AUTO) && IsCommand(pipe_req_, len, DapCmd::INFO);
+        const bool is_barrier = is_info || IsCommand(pipe_req_, len, DapCmd::CONNECT) ||
+                                IsCommand(pipe_req_, len, DapCmd::DISCONNECT);
+        if (is_barrier)
+        {
+          DrainUsbPipeline();
+          uint16_t out = 0U;
+          if (!OnUsbCommand(Transport::USB, pipe_req_, len, pipe_resp_,
+                            sizeof(pipe_resp_), out))
+          {
+            exec_.ExecuteHere(Transport::USB, pipe_req_, len, pipe_resp_,
+                              sizeof(pipe_resp_), out);
+          }
+          exec_.ObserveActivity(Transport::USB, pipe_req_, len);
+          SubmitBlocking(epoch, pipe_resp_, out);
+          break;
+        }
+        replay_.Note(pipe_req_, len);
+        exec_.ObserveActivity(Transport::USB, pipe_req_, len);
+        (void)host_.EnqueueAsync(pipe_req_, len, epoch, usb_submit_, usb_ctx_);
+        added = true;
+      }
+      if (added && host_.InFlight() > 0U)
+      {
+        (void)host_.PollPipeline(NowUs(), usb_submit_, usb_ctx_);
+      }
+    }
+  }
+
+  static constexpr uint16_t kPipeBufSize = (WindowSize > 1U) ? kMaxMessage : 1U;
+
   ExecT& exec_;
   Store& store_;
   const uint8_t* uid_;
@@ -591,9 +722,15 @@ class RadioLink
   bool role_override_pending_ = false;
 
   RadioPort<RadioT> port_;
-  HostLink<RadioT> host_;
-  RemoteLink<RadioT, ExecT> remote_;
+  HostLink<RadioT, WindowSize> host_;
+  RemoteLink<RadioT, ExecT, WindowSize> remote_;
   PairingAgent<RadioT> pairing_;
+
+  TakeUsbFn usb_take_ = nullptr;
+  SubmitUsbFn usb_submit_ = nullptr;
+  void* usb_ctx_ = nullptr;
+  uint8_t pipe_req_[kPipeBufSize] = {};
+  uint8_t pipe_resp_[kPipeBufSize] = {};
 
   bool session_wireless_ = false;
   bool session_local_ = false;

@@ -7,9 +7,9 @@
 //   LibXR::ErrorCode Start(const LinkParams& params)
 //       按参数启动并进入接收；可以重复调用，每次都重新校准，可以阻塞几 ms。启动失败由驱动
 //       自己恢复。
-//   uint8_t MaxPayload() const
-//       当前速率下一包的最大字节数，kMinPayload 到 255。只取决于速率，一对探针上相同。
-//   LibXR::ErrorCode Send(const uint8_t* data, uint8_t size)
+//   uint8_t / uint16_t MaxPayload() const
+//       当前速率下一包的最大字节数，至少 kMinPayload。只取决于速率，一对探针上相同。
+//   LibXR::ErrorCode Send(const uint8_t* data, uint8_t / uint16_t size)
 //       开始发一包就返回，size 为 1 到 MaxPayload()。只有上一包还在发射时返回 BUSY，这个
 //       状态不靠 Poll() 也会结束；其他返回值都表示这一包已被收下。紧接着发的包之间不回
 //       接收。
@@ -39,10 +39,10 @@
 //   LibXR::ErrorCode Start(const LinkParams& params)
 //       Start with these parameters and enter receive. It may be called again, calibrates
 //       each time and may block for a few ms. A failed start recovers in the driver.
-//   uint8_t MaxPayload() const
-//       Largest packet at the current rate, kMinPayload to 255. It depends on the rate
+//   uint8_t / uint16_t MaxPayload() const
+//       Largest packet at the current rate, at least kMinPayload. It depends on the rate
 //       only and is the same on both probes of a pair.
-//   LibXR::ErrorCode Send(const uint8_t* data, uint8_t size)
+//   LibXR::ErrorCode Send(const uint8_t* data, uint8_t / uint16_t size)
 //       Start sending one packet and return; size is 1 to MaxPayload(). BUSY only while
 //       the previous packet is on air, and that ends without Poll(); any other result
 //       means the packet was taken. Packets sent right after each other do not return
@@ -72,6 +72,7 @@
 // kPacketWaitUs: host and remote both use it to decide whether another packet will come.
 
 #include <cstdint>
+#include <type_traits>
 
 namespace XrDap::Radio
 {
@@ -98,5 +99,21 @@ struct LinkParams
 inline constexpr uint8_t kMinPayload = 127;
 /// 等下一包多久 / How long to wait for the next packet.
 inline constexpr uint32_t kPacketWaitUs = 3'000;
+
+/// 收发器缓冲大小特性：未定义 kMaxPayload 时按 256 兼容 SX1281 驱动。
+/// Buffer size trait: defaults to 256 for drivers like SX1281 without kMaxPayload.
+template <typename RadioT, typename = void>
+struct RadioMaxPayload
+{
+  static constexpr uint16_t value = 256U;
+};
+
+template <typename RadioT>
+struct RadioMaxPayload<RadioT, std::void_t<decltype(RadioT::kMaxPayload)>>
+{
+  static constexpr uint16_t value = RadioT::kMaxPayload > 256U
+                                        ? static_cast<uint16_t>(RadioT::kMaxPayload)
+                                        : static_cast<uint16_t>(256U);
+};
 
 }  // namespace XrDap::Radio

@@ -80,13 +80,13 @@ inline constexpr uint8_t kPingPayload = 2;
 inline constexpr uint8_t kChannelPayload = 3;
 
 /// @brief total 字节的消息分成几片 / Number of fragments of a `total`-byte message.
-uint8_t FragmentCount(uint16_t total, uint8_t fragment);
+uint8_t FragmentCount(uint16_t total, uint16_t fragment);
 
 /// @brief 写出消息的第 index 片，返回包长 / Write fragment `index` of a message and
 ///        return the packet size.
 /// @param out 至少 kHeader + fragment 字节 / At least kHeader + fragment bytes.
-uint8_t BuildFragment(uint8_t kind, uint8_t sequence, const uint8_t* message,
-                      uint16_t total, uint8_t fragment, uint8_t index, uint8_t* out);
+uint16_t BuildFragment(uint8_t kind, uint8_t sequence, const uint8_t* message,
+                       uint16_t total, uint16_t fragment, uint8_t index, uint8_t* out);
 
 /// @brief 这是消息的最后一片（包长已检查）/ This is the last fragment of its message
 ///        (packet size checked).
@@ -143,7 +143,7 @@ class Reassembler
   ///       的分片都作为 DUPLICATE 丢弃 / A different sequence, count or total first drops
   ///       the message being assembled. After a message completes, its fragments are
   ///       dropped as DUPLICATE.
-  Result Add(const uint8_t* packet, int size, uint8_t fragment);
+  Result Add(const uint8_t* packet, int size, uint16_t fragment);
 
   /// 这个包头与当前消息的序号、片数和总长都相同（包长已检查）/ This header has the
   /// sequence, count and total of the current message (packet size checked).
