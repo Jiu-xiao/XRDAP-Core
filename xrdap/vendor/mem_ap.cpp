@@ -260,57 +260,28 @@ MemAp::DiscreteResult MemAp::ReadDiscrete(ApState& ap, uint8_t size, const SubIt
                                           const uint16_t* order, uint16_t count,
                                           uint8_t* out)
 {
-  if (count == 0U || (size != 1U && size != 2U && size != 4U) || !SetSize(ap, size, false))
+  if (count == 0U || (size != 1U && size != 2U && size != 4U) ||
+      !SetSize(ap, size, false))
   {
     return {0U, (count == 0U) ? uint16_t{0U} : uint16_t{1U}};
   }
-  Ack ack = Ack::NO_ACK;
-  uint32_t value = 0U;
   uint16_t confirmed = 0U;
-  uint32_t prev_addr =
-      items[order[0]].item.base +
-      static_cast<uint32_t>(static_cast<int32_t>(items[order[0]].item.final_off));
-  if (TxnOk(swd_.ApWriteTxn(kApTar, prev_addr, ack), ack) &&
-      TxnOk(swd_.ApReadPostedTxn(kApDrw, value, ack), ack))
+  for (uint16_t k = 0U; k < count; ++k)
   {
-    for (uint16_t k = 1U; k < count; ++k)
+    const uint32_t addr =
+        items[order[k]].item.base +
+        static_cast<uint32_t>(static_cast<int32_t>(items[order[k]].item.final_off));
+    uint32_t value = 0U;
+    if (!ReadWord(ap, addr, value))
     {
-      const uint32_t next_addr =
-          items[order[k]].item.base +
-          static_cast<uint32_t>(static_cast<int32_t>(items[order[k]].item.final_off));
-      if (!TxnOk(swd_.ApWriteTxn(kApTar, next_addr, ack), ack))
-      {
-        ap.written = false;
-        ap.tar_valid = false;
-        ClearSticky();
-        return {confirmed, static_cast<uint16_t>(confirmed + 1U)};
-      }
-      if (!TxnOk(swd_.ApReadPostedTxn(kApDrw, value, ack), ack))
-      {
-        // ApReadPostedTxn may fail after the target ACKed with a parity error, meaning item k
-        // was already posted on the bus; advance `done` past k so it is never re-read.
-        ap.written = false;
-        ap.tar_valid = false;
-        ClearSticky();
-        return {confirmed, static_cast<uint16_t>(confirmed + 2U)};
-      }
-      StoreLaneValue(size, prev_addr, value, out + confirmed * size);
-      prev_addr = next_addr;
-      ++confirmed;
+      ap.written = false;
+      ap.tar_valid = false;
+      return {confirmed, static_cast<uint16_t>(confirmed + 1U)};
     }
-    if (TxnOk(swd_.DpReadRdbuffTxn(value, ack), ack))
-    {
-      StoreLaneValue(size, prev_addr, value, out + confirmed * size);
-      ap.written_tar = prev_addr;
-      ap.tar_valid = true;
-      const uint16_t total = static_cast<uint16_t>(confirmed + 1U);
-      return {total, total};
-    }
+    StoreLaneValue(size, addr, value, out + confirmed * size);
+    ++confirmed;
   }
-  ap.written = false;
-  ap.tar_valid = false;
-  ClearSticky();
-  return {confirmed, static_cast<uint16_t>(confirmed + 1U)};
+  return {confirmed, confirmed};
 }
 
 bool MemAp::ReadWord(ApState& ap, uint32_t addr, uint32_t& val)

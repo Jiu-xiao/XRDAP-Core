@@ -67,9 +67,9 @@ constexpr uint16_t kMaxItems = static_cast<uint16_t>(XRDAP_PORT_MAX_ITEMS);
 constexpr uint16_t kMaxItems = 32;
 #endif
 static_assert(kMaxItems >= 1U && kMaxItems <= 256U, "kMaxItems must be in [1, 256]");
-/// SUB_START 标志位：bit0 满时丢新帧，bit1 紧凑帧，bit2 还有后续分包，bit3 追加到已暂存条目
-/// SUB_START flag bits: bit0 stop on full, bit1 compact frames, bit2 more packets follow,
-/// bit3 append to staged items.
+/// SUB_START 标志位：bit0 满时丢新帧，bit1 紧凑帧，bit2 还有后续分包，bit3
+/// 追加到已暂存条目 SUB_START flag bits: bit0 stop on full, bit1 compact frames, bit2
+/// more packets follow, bit3 append to staged items.
 constexpr uint8_t kSubFlagStopOnFull = 1U << 0;
 constexpr uint8_t kSubFlagCompact = 1U << 1;
 constexpr uint8_t kSubFlagMore = 1U << 2;

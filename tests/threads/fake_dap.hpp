@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <thread>
 #include <vector>
@@ -19,10 +20,16 @@
 #include "../vendor/fixture.hpp"
 #include "libxr_type.hpp"
 #include "semaphore.hpp"
+#include "usb/core/core.hpp"
 #include "xrdap/activity/dap_activity.hpp"
 #include "xrdap/protocol/dap_cmd.hpp"
 #include "xrdap/session/executor.hpp"
 #include "xrdap/vendor/dap_vendor.hpp"
+
+namespace LibXR::USB
+{
+class EndpointPool;
+}  // namespace LibXR::USB
 
 namespace XrDapTest
 {
@@ -35,15 +42,28 @@ class FakeDap
   using LengthHook = bool (*)(void*, const uint8_t*, uint16_t, uint16_t&);
   using SessionResetGate = bool (*)(void*);
 
-  class VendorPort
-  {
-   public:
-    virtual ErrorCode OnVendorOut(bool, uint8_t, LibXR::ConstRawData) = 0;
-    virtual LibXR::ConstRawData OnVendorIn(bool, uint8_t) = 0;
+  virtual ~FakeDap() = default;
 
-   protected:
-    ~VendorPort() = default;
-  };
+  virtual size_t GetControlReceiveCapacity() const { return 64U; }
+
+  virtual ErrorCode OnControlRequest(bool, const LibXR::USB::SetupPacket&,
+                                     LibXR::ConstRawData&)
+  {
+    base_control_requests.fetch_add(1U);
+    return ErrorCode::NOT_SUPPORT;
+  }
+
+  virtual ErrorCode OnControlData(bool, const LibXR::USB::SetupPacket&,
+                                  LibXR::ConstRawData)
+  {
+    base_control_data.fetch_add(1U);
+    return ErrorCode::NOT_SUPPORT;
+  }
+
+  virtual void UnbindEndpoints(LibXR::USB::EndpointPool&, bool)
+  {
+    base_unbinds.fetch_add(1U);
+  }
 
   void SetCommandHook(Hook hook, void* ctx, LengthHook)
   {
@@ -55,9 +75,8 @@ class FakeDap
     gate_ = gate;
     gate_ctx_ = ctx;
   }
-  void SetVendorPort(VendorPort* port) { port_ = port; }
 
-  ErrorCode WaitForWork(uint32_t timeout_ms)
+  ErrorCode WaitForWork(uint32_t timeout_ms, bool consume_wake = false)
   {
     if (timeout_ms != 0U)
     {
@@ -67,7 +86,10 @@ class FakeDap
     {
       return ErrorCode::TIMEOUT;
     }
-    usb_.Post();
+    if (!consume_wake)
+    {
+      usb_.Post();
+    }
     return ErrorCode::OK;
   }
 
@@ -114,13 +136,16 @@ class FakeDap
   /// reset SWD after a USB bind or unbind.
   bool SessionResetAllowed() { return gate_(gate_ctx_); }
 
-  VendorPort* port_ = nullptr;
   /// 执行完的 USB 命令数 / USB commands that have run.
   std::atomic<uint32_t> usb_done{0U};
   /// WakeStep 的次数 / Calls of WakeStep.
   std::atomic<uint32_t> wakes{0U};
   /// 进入带超时等待的次数 / Times a wait with a timeout was entered.
   std::atomic<uint32_t> waits{0U};
+  /// 透传给基类的控制请求/数据/解绑计数 / Control/unbind calls delegated to base.
+  std::atomic<uint32_t> base_control_requests{0U};
+  std::atomic<uint32_t> base_control_data{0U};
+  std::atomic<uint32_t> base_unbinds{0U};
   /// 执行上下文的线程，ExecThread 起来之前没有 / The execution context's thread; none
   /// before an ExecThread starts.
   std::atomic<std::thread::id> execution_thread{};

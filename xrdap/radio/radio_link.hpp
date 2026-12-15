@@ -55,6 +55,7 @@
 #include "xrdap/radio/radio_port.hpp"
 #include "xrdap/radio/remote_link.hpp"
 #include "xrdap/radio/settings.hpp"
+#include "xrdap/radio/uart_channel.hpp"
 #include "xrdap/session/transport.hpp"
 
 namespace XrDap::Radio
@@ -63,8 +64,13 @@ namespace XrDap::Radio
 /// @brief 无线 DAP 会话 / DAP sessions over the radio.
 /// @tparam RadioT 收发器驱动（transceiver.hpp）/ Transceiver driver (transceiver.hpp).
 /// @tparam ExecT 命令执行器（Executor<DapT>）/ Command executor (Executor<DapT>).
-/// @tparam WindowSize 空中并发窗口大小（1 = 原停等）/ In-flight air window depth (1 = legacy).
-template <typename RadioT, typename ExecT, uint8_t WindowSize = 1>
+/// @tparam WindowSize 空中并发窗口大小（1 = 原停等）/ In-flight air window depth (1 =
+/// legacy).
+/// @tparam UartChunkCap 无线串口子信道单包缓冲上限（默认 kUartMaxChunk = 512 B；RAM 紧张
+///         平台如 SX1281 可按实际 MTU 传 237 B 节省内存）/ Radio UART chunk storage cap
+///         (defaults to 512 B; RAM-tight SX1281 boards may pass 237 B).
+template <typename RadioT, typename ExecT, uint8_t WindowSize = 1,
+          uint16_t UartChunkCap = kUartMaxChunk>
 class RadioLink
 {
  public:
@@ -101,6 +107,89 @@ class RadioLink
     usb_submit_ = submit;
     usb_ctx_ = ctx;
   }
+
+  /// @brief 注册或注销无线串口后端；未注册时现有 DAP 路径零开销、零空口额外包 / Attach
+  ///        or detach the wireless UART backend; when unset, the DAP path has zero
+  ///        behavior change and zero extra air packets.
+  void SetUartPort(UartPort* port)
+  {
+    const bool was_uart_only_auto =
+        (setting_ == RoleSetting::AUTO) && !session_wireless_ && uart_wireless_;
+    uart_port_ = port;
+    uart_channel_.SetPort(port);
+    RadioUartChannelBase* ch = (port != nullptr) ? &uart_channel_ : nullptr;
+    host_.SetUartChannel(ch);
+    remote_.SetUartChannel(ch);
+    port_.SetExtraRx(port != nullptr ? &RadioLink::ExtraRxHook : nullptr, this);
+    if (port == nullptr)
+    {
+      uart_active_ = false;
+      uart_wireless_ = false;
+      uart_probe_attempted_ = false;
+      if (was_uart_only_auto && host_.Active())
+      {
+        if (host_.PeerLost())
+        {
+          host_.AbandonAndReturnToControl();
+        }
+        else
+        {
+          host_.Reset();
+        }
+      }
+      if (!uart_detached_)
+      {
+        uart_detached_ = true;
+        uart_host_epoch_ = host_.LeaseEpoch();
+        uart_remote_epoch_ = remote_.LeaseEpoch();
+      }
+    }
+    else
+    {
+      if (uart_detached_ && (host_.LeaseEpoch() != uart_host_epoch_ ||
+                             remote_.LeaseEpoch() != uart_remote_epoch_))
+      {
+        uart_channel_.ResetSession();
+      }
+      uart_detached_ = false;
+      uart_host_epoch_ = host_.LeaseEpoch();
+      uart_remote_epoch_ = remote_.LeaseEpoch();
+    }
+  }
+
+  /// @brief 通知串口活跃状态（如 CDC DTR 打开或本地流量活跃），允许在无 DAP_Connect 时
+  ///        独立建立并维持无线会话 / Notify UART activity (e.g. CDC DTR open or traffic),
+  ///        allowing an independent wireless session without DAP_Connect.
+  void SetUartActive(bool active)
+  {
+    if (active && !uart_active_)
+    {
+      uart_probe_attempted_ = false;
+    }
+    uart_active_ = active;
+  }
+
+  bool UartActive() const { return uart_active_; }
+
+  /// @brief 无线串口当前是否应走远端（false 时上层 UartRouter 回落本板 UART）/ Whether
+  ///        UART traffic should route to the wireless peer (false tells UartRouter to
+  ///        fall back to local board UART).
+  bool UartUseRemote() const
+  {
+    return uart_port_ != nullptr && port_.Running() && !port_.Pairing() &&
+           uart_wireless_ && host_.Active() && !host_.PeerLost() && host_.UartConfirmed();
+  }
+
+  /// @brief 向对端异步下发 UART 线缆参数（kUartConfig）/ Queue async UART line config
+  ///        sync to peer.
+  bool RequestUartConfig(const UartLineConfig& cfg)
+  {
+    return uart_port_ != nullptr && uart_channel_.RequestConfig(cfg);
+  }
+
+  const UartChannelStats& UartStats() const { return uart_channel_.GetStats(); }
+  const RadioUartChannelBase& UartChannel() const { return uart_channel_; }
+  RadioUartChannelBase& UartChannel() { return uart_channel_; }
 
   /// @brief 装上转发钩子并按设置启动 / Install the forwarder hook and start from the
   ///        settings.
@@ -153,10 +242,18 @@ class RadioLink
         PumpUsbPipeline();
       }
     }
+    if (uart_port_ != nullptr)
+    {
+      MaintainUartSession();
+    }
     switch (CurrentRole())
     {
       case Role::HOST:
         host_.Serve(NowUs());
+        if (uart_port_ != nullptr)
+        {
+          ReconcileUartHostState();
+        }
         break;
       case Role::REMOTE:
         remote_.Serve();
@@ -188,8 +285,31 @@ class RadioLink
   bool PairingActive() const { return pair_requested_ || port_.Pairing(); }
   bool NeedsServiceNow() const
   {
+    bool uart_needs = false;
+    if (uart_port_ != nullptr && port_.Running() && !port_.Pairing() &&
+        !port_.Radio().Sending())
+    {
+      const uint32_t now = NowUs();
+      const uint16_t max_payload = static_cast<uint16_t>(port_.Radio().MaxPayload());
+      const Role role = CurrentRole();
+      const bool probe_due =
+          uart_active_ && !host_.UartConfirmed() && !session_local_ &&
+          !remote_.Active() &&
+          (setting_ == RoleSetting::AUTO || setting_ == RoleSetting::HOST) &&
+          (!host_.Active() || !host_.PeerLost()) &&
+          (!uart_probe_attempted_ ||
+           static_cast<uint32_t>(now - last_uart_probe_us_) >= kUartProbeIntervalUs);
+      const bool host_uart_ready =
+          role == Role::HOST && host_.Active() && !host_.PeerLost() &&
+          (host_.UartConfirmed() ? uart_channel_.HasImmediateWork(now, max_payload, false)
+                                 : host_.UartProbePending());
+      const bool remote_uart_ready =
+          role == Role::REMOTE && remote_.Active() && remote_.UartConfirmed() &&
+          uart_channel_.HasImmediateWork(now, max_payload, true);
+      uart_needs = probe_due || host_uart_ready || remote_uart_ready;
+    }
     return pair_requested_ || port_.Pairing() || PipelineActive() ||
-           host_.InFlight() > 0U ||
+           host_.InFlight() > 0U || uart_needs ||
            (!port_.Radio().Sending() &&
             (remote_.Answering() || remote_.HasQueuedAnswer()));
   }
@@ -242,19 +362,25 @@ class RadioLink
         return Role::REMOTE;
       case RoleSetting::AUTO:
       default:
+      {
         // 主机会话空闲结束（H3）后探针重新服务无线；工具接着发的命令仍然转发，不会落到
         // 本地目标上。 / After the host session ended on idle (H3) the probe serves the
         // radio again; commands a tool sends later are still forwarded and do not reach
         // the local target.
-        return session_wireless_ && host_.Active()    ? Role::HOST
-               : session_wireless_ || !session_local_ ? Role::REMOTE
-                                                      : Role::LOCAL;
+        const bool host_want = session_wireless_ || uart_wireless_;
+        return host_want && host_.Active()    ? Role::HOST
+               : host_want || !session_local_ ? Role::REMOTE
+                                              : Role::LOCAL;
+      }
     }
   }
 
   /// 远端会话打开（对方经无线在用本探针）/ A remote session is open (the peer drives this
   /// probe over the radio).
   bool RemoteActive() const { return port_.Running() && remote_.Active(); }
+  /// 远端会话已确认当前主机支持无线 UART 子信道 / Active remote session has confirmed
+  /// peer UART subchannel capability.
+  bool RemoteUartActive() const { return port_.Running() && remote_.UartConfirmed(); }
 
   /// 配对状态 / Pairing state.
   PairState Pairing() const { return pair_state_; }
@@ -265,6 +391,151 @@ class RadioLink
   // radio again (a tool that quit without DAP_Disconnect).
   static constexpr uint32_t kLocalSessionIdleUs = 5'000'000;
   static constexpr uint32_t kUsbSubmitTimeoutUs = 100'000U;
+  static constexpr uint32_t kUartProbeIntervalUs = 1'000'000U;
+
+  static void ExtraRxHook(void* ctx, const uint8_t* packet, int size, uint32_t now_us)
+  {
+    auto* self = static_cast<RadioLink*>(ctx);
+    if (self->uart_port_ != nullptr)
+    {
+      if (self->uart_channel_.OnPacket(packet, size, now_us))
+      {
+        self->host_.NotePeerUartConfirmed();
+      }
+    }
+  }
+
+  void MaintainUartSession()
+  {
+    if (!uart_active_)
+    {
+      return;
+    }
+    const uint32_t now = NowUs();
+    if (host_.Active() && !host_.PeerLost())
+    {
+      if (host_.UartConfirmed())
+      {
+        uart_wireless_ = true;
+        host_.KeepAlive(now);
+        return;
+      }
+      if (!uart_probe_attempted_ ||
+          static_cast<uint32_t>(now - last_uart_probe_us_) >= kUartProbeIntervalUs)
+      {
+        last_uart_probe_us_ = now;
+        uart_probe_attempted_ = true;
+        if (host_.InFlight() > 0U)
+        {
+          host_.RequestUartProbe();
+        }
+        else if (host_.ConfirmUartSubchannel())
+        {
+          uart_wireless_ = true;
+          host_.KeepAlive(now);
+        }
+        else
+        {
+          uart_wireless_ = false;
+          if (setting_ == RoleSetting::AUTO && !session_wireless_)
+          {
+            host_.Reset();
+            uart_channel_.ResetSession();
+          }
+        }
+      }
+      return;
+    }
+    if (host_.Active() && host_.PeerLost())
+    {
+      if (!session_wireless_ && host_.InFlight() == 0U &&
+          (setting_ == RoleSetting::AUTO || setting_ == RoleSetting::HOST))
+      {
+        host_.AbandonAndReturnToControl();
+        uart_wireless_ = false;
+        uart_channel_.ResetSession();
+      }
+      else
+      {
+        return;
+      }
+    }
+    if (host_.Active() || session_local_ || remote_.Active() ||
+        (setting_ != RoleSetting::AUTO && setting_ != RoleSetting::HOST))
+    {
+      return;
+    }
+    if (!uart_probe_attempted_ ||
+        static_cast<uint32_t>(now - last_uart_probe_us_) >= kUartProbeIntervalUs)
+    {
+      last_uart_probe_us_ = now;
+      uart_probe_attempted_ = true;
+      if (host_.ReachPeer())
+      {
+        uart_channel_.ResetSession();
+        if (host_.ConfirmUartSubchannel())
+        {
+          uart_wireless_ = true;
+        }
+        else
+        {
+          host_.Reset();
+          uart_wireless_ = false;
+        }
+      }
+      else
+      {
+        host_.Abandon();
+        uart_wireless_ = false;
+      }
+    }
+  }
+
+  void ReconcileUartHostState()
+  {
+    if (!uart_wireless_)
+    {
+      return;
+    }
+    if (!host_.Active())
+    {
+      uart_wireless_ = false;
+      uart_channel_.ResetSession();
+      return;
+    }
+    if (host_.InFlight() > 0U)
+    {
+      return;
+    }
+    if (!host_.UartConfirmed() && !host_.UartProbePending())
+    {
+      uart_wireless_ = false;
+    }
+    if (setting_ == RoleSetting::AUTO && !session_wireless_ &&
+        (host_.PeerLost() || !uart_wireless_))
+    {
+      if (host_.PeerLost())
+      {
+        host_.AbandonAndReturnToControl();
+      }
+      else
+      {
+        host_.Reset();
+      }
+      uart_wireless_ = false;
+      uart_channel_.ResetSession();
+      last_uart_probe_us_ = NowUs();
+      uart_probe_attempted_ = true;
+    }
+    else if (setting_ == RoleSetting::HOST && !session_wireless_ && host_.PeerLost())
+    {
+      host_.AbandonAndReturnToControl();
+      uart_wireless_ = false;
+      uart_channel_.ResetSession();
+      last_uart_probe_us_ = NowUs();
+      uart_probe_attempted_ = true;
+    }
+  }
 
   static bool IsOwnOp(uint8_t op)
   {
@@ -312,7 +583,9 @@ class RadioLink
   {
     session_wireless_ = false;
     session_local_ = false;
+    uart_wireless_ = false;
     host_.Reset();
+    uart_channel_.ResetSession();
   }
 
   static void AnswerDoneHook(void* ctx) { static_cast<RadioLink*>(ctx)->Apply(); }
@@ -354,8 +627,24 @@ class RadioLink
     switch (setting_)
     {
       case RoleSetting::HOST:
-        (void)host_.Forward(req, len, resp, cap, out, false);
+      {
+        const bool keep_for_uart =
+            uart_port_ != nullptr && uart_active_ && host_.UartConfirmed();
+        (void)host_.Forward(req, len, resp, cap, out, false, keep_for_uart);
+        if (IsCommand(req, len, DapCmd::DISCONNECT) &&
+            (!keep_for_uart || !host_.UartConfirmed()) && host_.Active())
+        {
+          if (host_.PeerLost())
+          {
+            host_.AbandonAndReturnToControl();
+          }
+          else
+          {
+            host_.Reset();
+          }
+        }
         return true;
+      }
       case RoleSetting::LOCAL:
       case RoleSetting::REMOTE:
         return false;
@@ -378,6 +667,14 @@ class RadioLink
       session_local_ = !session_wireless_;
       if (session_wireless_)
       {
+        if (uart_port_ != nullptr)
+        {
+          uart_channel_.ResetSession();
+          if (uart_active_)
+          {
+            uart_probe_attempted_ = false;
+          }
+        }
         for (uint8_t i = 0; i < SettingsReplay::kSettings; ++i)
         {
           if (replay_.Size(i) == 0U)
@@ -404,10 +701,31 @@ class RadioLink
       }
       return false;
     }
-    (void)host_.Forward(req, len, resp, cap, out, false);
+    const bool keep_for_uart =
+        uart_port_ != nullptr && uart_active_ && host_.UartConfirmed();
+    (void)host_.Forward(req, len, resp, cap, out, false, keep_for_uart);
     if (IsCommand(req, len, DapCmd::DISCONNECT))
     {
       session_wireless_ = false;
+      if (keep_for_uart && host_.Active() && host_.UartConfirmed())
+      {
+        uart_wireless_ = true;
+      }
+      else
+      {
+        uart_wireless_ = false;
+        if (host_.Active())
+        {
+          if (host_.PeerLost())
+          {
+            host_.AbandonAndReturnToControl();
+          }
+          else
+          {
+            host_.Reset();
+          }
+        }
+      }
     }
     return true;
   }
@@ -736,6 +1054,16 @@ class RadioLink
   bool session_local_ = false;
   uint32_t last_usb_us_ = 0;
   SettingsReplay replay_;
+
+  UartPort* uart_port_ = nullptr;
+  RadioUartChannelT<UartChunkCap> uart_channel_;
+  bool uart_active_ = false;
+  bool uart_wireless_ = false;
+  bool uart_probe_attempted_ = false;
+  uint32_t last_uart_probe_us_ = 0;
+  uint32_t uart_host_epoch_ = 0U;
+  uint32_t uart_remote_epoch_ = 0U;
+  bool uart_detached_ = false;
 
   PairState pair_state_ = PairState::IDLE;
   bool pair_requested_ = false;

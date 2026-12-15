@@ -90,20 +90,22 @@ static XrDap::Executor<Dap> exec(dap, vendor, activity);  // 装好命令钩子�
 vendor.SetUsbResetSource(&usb.BusResets());  // 复位计数变了，连接在 USB 上时连接作废
 ```
 
-`usb` 是平台用 `ResetCountingUsb` 包了一层的 libxr USB 类，它数 libxr 报给每个类的总线复位。别的链路（串口、TCP、无线）的任务只投递请求并等应答，各链路在自己丢失时告诉执行器：
+`usb` 是平台用 `ResetCountingUsb` 包了一层的 libxr USB 类，它统计 libxr 在总线复位、断开或配置撤销时向每个设备类调用的 `UnbindEndpoints()`。别的链路（串口、TCP、无线）的任务只投递请求并等应答，各链路在自己丢失时告诉执行器：
 
 ```cpp
 // TCP 服务：每个请求（在链路自己的任务里，不是执行上下文）
-exec.Execute(XrDap::Transport::TCP, req, len, resp, sizeof(resp), out);
+uint32_t tcp_token = 0U;
+exec.Execute(XrDap::Transport::TCP, req, len, resp, sizeof(resp), out, &tcp_token);
 // 客户端断开
-exec.LinkLost(XrDap::Transport::TCP);
+exec.LinkLost(XrDap::Transport::TCP, tcp_token);
 
 // 无线远端：执行对端发来的命令；会话号变了或为 0 时链路丢了
-exec.Execute(XrDap::Transport::RADIO, req, len, resp, sizeof(resp), out);
-exec.LinkLost(XrDap::Transport::RADIO);
+uint32_t radio_token = 0U;
+exec.ExecuteHere(XrDap::Transport::RADIO, req, len, resp, sizeof(resp), out, &radio_token);
+exec.LinkLost(XrDap::Transport::RADIO, radio_token);
 ```
 
-每条链路同时只有一条请求在途。串口链路（`SerialLink`）自己记最后一个请求的时间，`kLeaseMs`（5 s）内没有请求就调 `LinkLost(SERIAL)`。连接不在这条链路上时，`LinkLost` 什么也不做。
+每条链路同时只有一条请求在途。串口链路（`SerialLink`）自己记最后一个请求的时间，`kLeaseMs`（5 s）内没有请求就调 `LinkLost(Transport::SERIAL, token)`；所有 `LinkLost` 调用只有当完整会话 token 仍匹配当前连接时才注销会话（旧会话的迟到通知绝不会清除同一链路上的新连接）。
 
 ### 单循环探针
 

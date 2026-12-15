@@ -34,7 +34,17 @@ template <typename RadioT>
 class RadioPort
 {
  public:
+  using ExtraRxFn = void (*)(void* ctx, const uint8_t* packet, int size, uint32_t now_us);
+
   explicit RadioPort(RadioT& radio) : radio_(radio) {}
+
+  /// @brief 可选：注册在等待 PING 应答期间收到的无线串口包回调 / Optional callback for
+  ///        wireless UART packets arriving while waiting for a PING reply.
+  void SetExtraRx(ExtraRxFn fn, void* ctx)
+  {
+    extra_rx_ = fn;
+    extra_rx_ctx_ = ctx;
+  }
 
   /// 按速率和身份启动，在控制信道上 / Start with this rate and identity, on the control
   /// channel.
@@ -102,40 +112,70 @@ class RadioPort
     FinishSending();
   }
 
-  void SendPing(uint8_t kind, uint8_t sequence, uint16_t session)
+  void SendPing(uint8_t kind, uint8_t sequence, uint16_t session, bool renew_only = false)
   {
-    Transmit(tx_, BuildPing(kind, sequence, session, tx_));
+    Transmit(tx_, BuildPing(kind, sequence, session, tx_, renew_only));
     FinishSending();
   }
 
-  /// 主机：发 PING(session)，timeout_us 内对方回 PONG 时为 true；每 PingWaitUs() 重发 /
-  /// Host: send PING(session); true when the peer answers with a PONG within timeout_us;
-  /// repeats every PingWaitUs().
-  bool Ping(uint16_t session, uint32_t timeout_us)
+  /// @brief PING 握手结果 / Outcome of a PING handshake.
+  enum class PingResult : uint8_t
+  {
+    TIMEOUT = 0,     ///< 超时未收到同序号 PONG / No matching PONG before timeout
+    OK = 1,          ///< 收到 PONG 且会话号一致 / PONG echoed our session
+    PEER_RESET = 2,  ///< 远端回报了不同或为 0 的会话号（已重启或过期）/ Peer echoed 0 or
+                     ///< a different session (rebooted or lease expired)
+  };
+
+  /// 主机：发 PING(session)，等待同序号 PONG。若 renew_only=true 且远端已丢租约，PONG
+  /// 回报实际持有的会话号（如 0）时立刻返回 PEER_RESET，以便主机同步重置两边后再开新会话
+  /// / Host: send PING(session) and wait for PONG. When renew_only=true and the peer
+  /// echoes a different/0 session, return PEER_RESET so both sides reset in lockstep.
+  PingResult PingEx(uint16_t session, uint32_t timeout_us, bool allow_extra_rx = false,
+                    bool renew_only = false)
   {
     if (!running_)
     {
-      return false;
+      return PingResult::TIMEOUT;
     }
     const uint8_t sequence = NextSequence();
     const uint32_t begin = NowUs();
     do
     {
-      SendPing(kPing, sequence, session);
+      SendPing(kPing, sequence, session, renew_only);
       const uint32_t deadline = NowUs() + PingWaitUs();
       while (static_cast<int32_t>(deadline - NowUs()) > 0)
       {
         radio_.Poll();
         uint16_t echoed = 0;
         const int n = radio_.Receive(rx_);
-        if (n > 0 && rx_[0] == kPong && rx_[1] == sequence && ParsePing(rx_, n, echoed) &&
-            echoed == session)
+        if (n > 0 && rx_[0] == kPong && rx_[1] == sequence && ParsePing(rx_, n, echoed))
         {
-          return true;
+          if (echoed == session)
+          {
+            return PingResult::OK;
+          }
+          if (renew_only && session != 0U)
+          {
+            return PingResult::PEER_RESET;
+          }
+        }
+        if (allow_extra_rx && session != 0U && extra_rx_ != nullptr && n >= kHeader &&
+            IsUartPacket(rx_[0]))
+        {
+          extra_rx_(extra_rx_ctx_, rx_, n, NowUs());
         }
       }
     } while (NowUs() - begin < timeout_us);
-    return false;
+    return PingResult::TIMEOUT;
+  }
+
+  /// 主机：发 PING(session)，timeout_us 内对方回 PONG 时为 true；每 PingWaitUs() 重发 /
+  /// Host: send PING(session); true when the peer answers with a PONG within timeout_us;
+  /// repeats every PingWaitUs().
+  bool Ping(uint16_t session, uint32_t timeout_us, bool allow_extra_rx = false)
+  {
+    return PingEx(session, timeout_us, allow_extra_rx, false) == PingResult::OK;
   }
 
   /// 主机：wait_us 内等一个 kind 类型、序号为 sequence 的包，收到时它在 Rx() 里 / Host:
@@ -160,7 +200,10 @@ class RadioPort
   /// 主机发出的下一条命令/控制请求序号 / The next command/control sequence.
   uint8_t NextCommandSequence() { return ++cmd_sequence_; }
 
-  uint16_t Fragment() const { return static_cast<uint16_t>(radio_.MaxPayload() - kHeader); }
+  uint16_t Fragment() const
+  {
+    return static_cast<uint16_t>(radio_.MaxPayload() - kHeader);
+  }
   uint8_t Channel() const { return channel_; }
 
   /// 按设置在用无线 / The radio is in use according to the settings.
@@ -201,6 +244,8 @@ class RadioPort
   uint8_t cmd_sequence_ = 0;
   bool running_ = false;
   bool pairing_ = false;
+  ExtraRxFn extra_rx_ = nullptr;
+  void* extra_rx_ctx_ = nullptr;
   uint8_t tx_[kBufSize] = {};
   uint8_t rx_[kBufSize] = {};
 };

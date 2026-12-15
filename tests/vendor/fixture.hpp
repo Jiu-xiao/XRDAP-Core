@@ -240,6 +240,8 @@ class ModelSwd final : public LibXR::Debug::Swd
 
   void ApWrite(uint32_t ap, const Request& req)
   {
+    // ADIv5: any AP write makes any uncollected posted AP read result UNKNOWN.
+    posted_ = 0xDEADBEEFU;
     if (req.addr2b == kApCsw)
     {
       ++csw_writes;

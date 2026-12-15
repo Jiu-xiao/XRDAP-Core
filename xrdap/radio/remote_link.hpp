@@ -22,6 +22,7 @@
 #include "xrdap/radio/packet.hpp"
 #include "xrdap/radio/radio_port.hpp"
 #include "xrdap/radio/session.hpp"
+#include "xrdap/radio/uart_channel.hpp"
 #include "xrdap/session/transport.hpp"
 
 namespace XrDap::Radio
@@ -45,6 +46,14 @@ class RemoteLink
   RemoteLink(RadioPort<RadioT>& port, ExecT& exec, AnswerDone answer_done, void* ctx)
       : port_(port), exec_(exec), answer_done_(answer_done), ctx_(ctx)
   {
+  }
+
+  /// 可选注册无线串口子信道（nullptr 表示不启用）/ Optionally attach the wireless UART
+  /// subchannel (nullptr disables it).
+  void SetUartChannel(RadioUartChannelBase* uart)
+  {
+    uart_ = uart;
+    dap_answers_since_uart_ = 0U;
   }
 
   /// 主循环每轮调用 / Call every round of the main loop.
@@ -75,7 +84,7 @@ class RemoteLink
     radio.Poll();
     const int n = radio.Receive(rx);
     const uint32_t now = NowUs();
-    if (n < kHeader)
+    auto maintain_idle_state = [&](bool send_uart)
     {
       if (lease_.Tick(now) == RemoteLease::Event::ENDED)
       {
@@ -86,26 +95,67 @@ class RemoteLink
         // 主机不在这个信道上了 / The host left this channel.
         port_.TuneTo(kControlChannel);
       }
+      if (send_uart && uart_ != nullptr && UartConfirmed() && !answering_ &&
+          tx_q_count_ == 0U && !radio.Sending())
+      {
+        (void)TrySendUartPacket(now);
+      }
+    };
+    if (n < kHeader)
+    {
+      maintain_idle_state(true);
       return;
     }
-    heard_host_us_ = now;
     const uint8_t sequence = rx[1];
     if (rx[0] == kChannel)
     {
-      FinishAnswer();
-      ChangeChannel(n, sequence, now);
+      if (ChangeChannel(n, sequence, now))
+      {
+        heard_host_us_ = now;
+      }
+      else
+      {
+        maintain_idle_state(false);
+      }
       return;
     }
     if (rx[0] == kPing)
     {
-      AnswerPing(n, sequence, now);
+      if (AnswerPing(n, sequence, now))
+      {
+        heard_host_us_ = now;
+      }
+      else
+      {
+        maintain_idle_state(false);
+      }
+      return;
+    }
+    if (IsUartPacket(rx[0]))
+    {
+      if (uart_ != nullptr && lease_.Active() && uart_->OnPacket(rx, n, now) &&
+          lease_.OnCommand(now))
+      {
+        heard_host_us_ = now;
+        uart_confirmed_ = true;
+        if (!answering_ && tx_q_count_ == 0U && !radio.Sending())
+        {
+          (void)TrySendUartPacket(NowUs());
+        }
+      }
+      else
+      {
+        maintain_idle_state(false);
+      }
       return;
     }
     const bool control = rx[0] == kCommand ? false : (rx[0] == kControl);
     if ((rx[0] != kCommand && !control) || !lease_.OnCommand(now))  // R5
     {
+      maintain_idle_state(false);
       return;
     }
+    heard_host_us_ = now;
     if (!ReceiveCommand(n))
     {
       return;
@@ -139,7 +189,7 @@ class RemoteLink
     else
     {
       exec_.ExecuteHere(Transport::RADIO, command_, commands_.Size(), slot.data,
-                        sizeof(slot.data), size);
+                        sizeof(slot.data), size, &link_token_);
     }
     executing_ = false;
     // 执行时听不到主机，这段时间不算它沉默：长命令执行完，主机还在等应答（R3）。 /
@@ -161,6 +211,10 @@ class RemoteLink
   /// answer still on its way is finished.
   void FinishAnswer()
   {
+    if (!port_.Running() && !port_.Pairing())
+    {
+      return;
+    }
     while (PumpAnswer() || tx_q_count_ > 0U || port_.Radio().Sending())
     {
       port_.Radio().Poll();
@@ -180,6 +234,13 @@ class RemoteLink
     answering_ = false;
     tx_q_head_ = 0U;
     tx_q_count_ = 0U;
+    dap_answers_since_uart_ = 0U;
+    uart_confirmed_ = false;
+    ++lease_epoch_;
+    if (uart_ != nullptr)
+    {
+      uart_->ResetSession();
+    }
   }
 
   /// 应答发出后再调用 AnswerDone / Call AnswerDone once the answer is out.
@@ -192,6 +253,10 @@ class RemoteLink
   /// 会话打开（对方经无线在用本探针）/ A session is open (the peer drives this probe over
   /// the radio).
   bool Active() const { return lease_.Active(); }
+  /// 对端已在当前租约内发送过合法串口包（确认支持 UART 子信道）/ Peer sent a valid
+  /// UART subchannel packet within the active lease.
+  bool UartConfirmed() const { return lease_.Active() && uart_confirmed_; }
+  uint32_t LeaseEpoch() const { return lease_epoch_; }
   /// 从缓存应答的次数 / Answers sent from the cache.
   uint32_t Duplicates() const { return duplicates_; }
 
@@ -213,33 +278,55 @@ class RemoteLink
     answering_ = false;
     tx_q_head_ = 0U;
     tx_q_count_ = 0U;
-    exec_.LinkLost(Transport::RADIO);
+    dap_answers_since_uart_ = 0U;
+    uart_confirmed_ = false;
+    ++lease_epoch_;
+    if (uart_ != nullptr)
+    {
+      uart_->ResetSession();
+    }
+    const uint32_t lost = link_token_;
+    link_token_ = 0U;
+    exec_.LinkLost(Transport::RADIO, lost);
     port_.TuneTo(kControlChannel);
   }
 
-  void ChangeChannel(int n, uint8_t sequence, uint32_t now)
+  bool ChangeChannel(int n, uint8_t sequence, uint32_t now)
   {
     uint16_t session = 0;
     uint8_t channel = kNoChannel;
     if (!ParseChannel(port_.Rx(), n, session, channel) || !IsChannel(channel) ||
         session != lease_.Session() || !lease_.OnCommand(now))
     {
-      return;
+      return false;
     }
+    FinishAnswer();
     port_.Transmit(port_.Tx(),
                    BuildChannel(kChannelAck, sequence, session, channel, port_.Tx()));
     port_.FinishSending();
     port_.TuneTo(channel);
+    return true;
   }
 
-  void AnswerPing(int n, uint8_t sequence, uint32_t now)
+  bool AnswerPing(int n, uint8_t sequence, uint32_t now)
   {
     uint16_t session = 0;
-    if (!ParsePing(port_.Rx(), n, session))
+    bool renew_only = false;
+    if (!ParsePing(port_.Rx(), n, session, renew_only))
     {
-      return;
+      return false;
     }
     const bool same_session = (session != 0U && session == lease_.Session());
+    // 仅续租心跳（RENEW_ONLY）绝不新建或重建已丢失/不同的租约；直接回报当前会话号
+    // （如 0），让主机同步重置后再以新会话号重建。 / A RENEW_ONLY PING must never
+    // recreate a lost or differing lease; echo our actual session id (e.g. 0) so the host
+    // resets in lockstep and opens a fresh session.
+    if (renew_only && !same_session)
+    {
+      port_.FinishSending();
+      port_.SendPing(kPong, sequence, lease_.Session());
+      return false;
+    }
     if (same_session)
     {
       FinishAnswer();
@@ -251,7 +338,11 @@ class RemoteLink
       tx_q_head_ = 0U;
       tx_q_count_ = 0U;
     }
-    has_expected_seq_ = false;
+    if (!same_session)
+    {
+      has_expected_seq_ = false;
+      ++lease_epoch_;
+    }
     const bool changed = lease_.OnPing(session, now) != RemoteLease::Event::NONE;
     // 先在 PING 来的信道上应答，再结束会话（结束时回 F）。 / Answer on the channel the
     // PING came on first, then end the session (which returns to F).
@@ -260,6 +351,7 @@ class RemoteLink
     {
       EndSession();
     }
+    return true;
   }
 
   // 收下命令的一个分片；其余分片紧跟着到，在这里接着收，不等主循环下一圈。命令齐了、这一串
@@ -393,6 +485,15 @@ class RemoteLink
         {
           return false;
         }
+        if (uart_ != nullptr && UartConfirmed() &&
+            dap_answers_since_uart_ >= kDapPerUartQuota && !radio.Sending())
+        {
+          if (TrySendUartPacket(NowUs()))
+          {
+            dap_answers_since_uart_ = 0U;
+            return true;
+          }
+        }
         const uint8_t slot_idx = tx_q_[tx_q_head_];
         tx_q_head_ = static_cast<uint8_t>((tx_q_head_ + 1U) % WindowSize);
         --tx_q_count_;
@@ -406,9 +507,8 @@ class RemoteLink
           answer_packet_ = BuildFragment(kAnswer, slot.seq, slot.data, slot.size,
                                          port_.Fragment(), answer_index_, port_.Tx());
         }
-        if (radio.Send(port_.Tx(),
-                       static_cast<decltype(radio.MaxPayload())>(answer_packet_)) !=
-            LibXR::ErrorCode::BUSY)
+        if (radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(
+                                       answer_packet_)) != LibXR::ErrorCode::BUSY)
         {
           answer_packet_ = 0;
           ++answer_index_;
@@ -424,12 +524,42 @@ class RemoteLink
         }
       }
       answering_ = false;
+      if (uart_ != nullptr && dap_answers_since_uart_ < kDapPerUartQuota)
+      {
+        ++dap_answers_since_uart_;
+      }
       if (done_pending_)
       {
         done_pending_ = false;
         answer_done_(ctx_);
       }
     }
+  }
+
+  static constexpr uint8_t kDapPerUartQuota = 8U;
+
+  bool TrySendUartPacket(uint32_t now)
+  {
+    if (uart_ == nullptr || !uart_->Enabled() || !UartConfirmed())
+    {
+      return false;
+    }
+    RadioT& radio = port_.Radio();
+    radio.Poll();
+    if (radio.Sending())
+    {
+      return false;
+    }
+    const uint16_t max_payload = static_cast<uint16_t>(radio.MaxPayload());
+    (void)uart_->PollTx(now, max_payload);
+    const uint16_t pkt_len =
+        uart_->BuildNextTx(now, max_payload, port_.Tx(), max_payload, true);
+    if (pkt_len == 0U)
+    {
+      return false;
+    }
+    return radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(pkt_len)) !=
+           LibXR::ErrorCode::BUSY;
   }
 
   struct AnswerSlot
@@ -467,6 +597,11 @@ class RemoteLink
   // Tx() 里待发的应答包长，0 为还没生成。 / Size of the answer packet waiting in Tx(), 0
   // before it is built.
   uint16_t answer_packet_ = 0;
+  RadioUartChannelBase* uart_ = nullptr;
+  bool uart_confirmed_ = false;
+  uint32_t lease_epoch_ = 0U;
+  uint8_t dap_answers_since_uart_ = 0U;
+  uint32_t link_token_ = 0U;
 };
 
 }  // namespace XrDap::Radio

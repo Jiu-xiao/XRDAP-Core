@@ -24,6 +24,7 @@
 #include "xrdap/radio/session.hpp"
 #include "xrdap/radio/settings.hpp"
 #include "xrdap/radio/transceiver.hpp"
+#include "xrdap/radio/uart_channel.hpp"
 #include "xrdap/serial/serial_frame.hpp"
 #include "xrdap/serial/serial_link.hpp"
 #include "xrdap/session/executor.hpp"
@@ -41,7 +42,9 @@
 // hook included) must compile.
 using RealDap = LibXR::USB::DapLinkV2Class<LibXR::Debug::Swd>;
 template class XrDap::Executor<RealDap>;
-template class XrDap::Control::UsbControl<RealDap>;
+template class XrDap::Control::UsbControlClass<RealDap>;
+template class XrDap::Control::UsbControlClass<XrDap::ResetCountingUsb<RealDap>>;
+template class XrDap::ResetCountingUsb<XrDap::Control::UsbControlClass<RealDap>>;
 template class XrDap::SerialLink<XrDap::Executor<RealDap>, 64U>;
 
 // 数总线复位的包装能套在端口用的 libxr USB 类上 / The reset-counting wrapper fits the

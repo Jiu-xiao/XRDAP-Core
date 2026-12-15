@@ -91,7 +91,16 @@ TEST(CompactFlag)
 TEST(ReservedFlagBitsAreArgumentErrors)
 {
   SubStartRequest req;
-  for (int bit = 2; bit < 8; ++bit)
+  // bit2 (MORE) 和 bit3 (APPEND) 用于分包 SUB_START；bit4..7 为保留位 / Bits 2 (MORE)
+  // and 3 (APPEND) belong to multi-packet SUB_START; bits 4..7 are reserved.
+  {
+    auto r = Head(1000, 0x0CU, 1);
+    AddItem(r, 0, 4);
+    CHECK_EQ(Parse(r, req), kOk);
+    CHECK(req.more);
+    CHECK(req.append);
+  }
+  for (int bit = 4; bit < 8; ++bit)
   {
     auto r = Head(1000, static_cast<uint8_t>(1U << bit), 1);
     AddItem(r, 0, 4);

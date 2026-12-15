@@ -16,12 +16,13 @@
 // 节拍计数加上实际跨过的周期数。采样醒来时读计数 c，没读过的最新节拍就是 c；从上一次采到
 // 的节拍到 c 之间没采的节拍都算跳过。来不及时不补做。
 // 每帧之后定下一个要采的节拍，有两种间隙策略（由 TickAccount::kDedicatedCore 选择）：
-//   - 共享核（kDedicatedCore == false）：从这一帧的节拍算起至少过了“这一帧的占用 + 间隙”，
+//   - 共享核（kDedicatedCore == false）：从这一帧的节拍算起至少过了“这一帧的占用 +
+//   间隙”，
 //     间隙为 max(kMinGapUs, 周期/8, 占用/4)（kMinGapUs = 15 µs），给同一核上别的任务留约
 //     1/5 以上时间；
 //   - 独占核（kDedicatedCore == true）：SWD/采样独占本核、USB/串口/TCP 协议任务在其他核上
-//     运行，零强制间隙（kMinGapUs = 0），只要求下一拍晚于采完时的计数（来不及时按跳拍略过，
-//     不补采）。
+//     运行，零强制间隙（kMinGapUs =
+//     0），只要求下一拍晚于采完时的计数（来不及时按跳拍略过， 不补采）。
 // 中断只在计数到达下一个要采的节拍时唤醒执行上下文（TickWakes），所以它只为要采的节拍
 // 醒来，不会为跳过的节拍一拍拍空转。
 //
@@ -109,8 +110,10 @@ class TickAccount
 // 采样帧的环形缓冲。每帧前面有 2 字节或 3 字节小端长度头（由 kRingFrameHdrBytes 决定），
 // 只按整帧取出：前 2 字节（Header）的低 12 位（kLenMask，bits 0..11）是帧长，bit 15
 // （0x8000）表示是否有条目失败；紧凑帧需要的位图字节数：
-//   - 2 字节头（kHdrBytes == 2，适用于 kMaxItems <= 32）：bits 12..14 直接存 3 位位图字节数；
-//   - 3 字节头（kHdrBytes == 3，适用于 kMaxItems == 256 等更大项数）：第 3 字节完整存 8 位
+//   - 2 字节头（kHdrBytes == 2，适用于 kMaxItems <= 32）：bits 12..14 直接存 3
+//   位位图字节数；
+//   - 3 字节头（kHdrBytes == 3，适用于 kMaxItems == 256 等更大项数）：第 3 字节完整存 8
+//   位
 //     位图字节数（最多 32 字节）。
 // 采样写、SUB_READ 读，都在同一个执行上下文里顺序进行，所以没有锁。
 //
@@ -122,8 +125,8 @@ class TickAccount
 //     byte count;
 //   - 3-byte header (kHdrBytes == 3, e.g. 256 items): the 3rd byte holds the full 8-bit
 //     bitmap byte count (up to 32 bytes).
-// Sampling writes and SUB_READ reads run sequentially in one execution context, so no lock
-// is needed.
+// Sampling writes and SUB_READ reads run sequentially in one execution context, so no
+// lock is needed.
 
 #include <cstdint>
 

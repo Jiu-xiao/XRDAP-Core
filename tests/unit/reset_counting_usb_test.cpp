@@ -1,63 +1,71 @@
 // SPDX-License-Identifier: Apache-2.0
-// 数总线复位的 USB 类。判据：libxr 把总线复位以 DeviceEvent::RESET 报给设备上的每个类，
-// 别的事件不是复位 / The USB class that counts bus resets. Oracle: libxr reports a bus
-// reset to every class on the device as DeviceEvent::RESET, and other events are not
-// resets.
+// 数 USB 端点解绑（总线复位 / 断开 / 去配置）的 USB 设备类。判据：libxr 新版 USB 核心
+// 在断开、复位或切换配置时调用每个类的 UnbindEndpoints，包装类递增计数并原样转发给 Base。
+//
+// The USB class that counts endpoint unbinds (bus reset / disconnect / teardown).
+// Oracle: the new libxr USB core calls UnbindEndpoints on every device class; the
+// wrapper increments its counter and forwards the call to Base unchanged.
 #include "xrdap/vendor/reset_counting_usb.hpp"
 
 #include "check.hpp"
 
+namespace LibXR::USB
+{
+class EndpointPool
+{
+};
+}  // namespace LibXR::USB
+
 namespace
 {
-using LibXR::USB::DeviceEvent;
+using LibXR::USB::EndpointPool;
 
-// 代替 libxr 的设备类：有带参数的构造函数和虚函数 OnDeviceEvent / Stand-in for a libxr
-// device class: a constructor with an argument and the virtual OnDeviceEvent.
+// 代替 libxr 的设备类：有带参数的构造函数和虚函数 UnbindEndpoints / Stand-in for a
+// libxr device class: a constructor with an argument and the virtual UnbindEndpoints.
 class FakeClass
 {
  public:
-  explicit FakeClass(int) {}
+  explicit FakeClass(int v) : init_arg(v) {}
   virtual ~FakeClass() = default;
-  virtual void OnDeviceEvent(bool in_isr, DeviceEvent event, uint8_t endpoint = 0)
+  virtual void UnbindEndpoints(EndpointPool& pool, bool in_isr)
   {
     ++seen;
+    last_pool = &pool;
     last_isr = in_isr;
-    last_event = event;
-    last_endpoint = endpoint;
   }
+  int init_arg = 0;
   int seen = 0;
+  EndpointPool* last_pool = nullptr;
   bool last_isr = false;
-  DeviceEvent last_event = DeviceEvent::RESET;
-  uint8_t last_endpoint = 0;
 };
 }  // namespace
 
 // libxr 经基类指针调用 / libxr calls through the base pointer.
-TEST(ResetCountingUsbCountsOnlyResets)
+TEST(ResetCountingUsbCountsUnbinds)
 {
+  EndpointPool pool;
   XrDap::ResetCountingUsb<FakeClass> usb(7);
+  CHECK_EQ(usb.init_arg, 7);
   FakeClass& as_base = usb;
   CHECK_EQ(usb.BusResets().load(), 0U);
-  as_base.OnDeviceEvent(true, DeviceEvent::RESET, 0);
+  as_base.UnbindEndpoints(pool, true);
   CHECK_EQ(usb.BusResets().load(), 1U);
-  as_base.OnDeviceEvent(false, DeviceEvent::ENDPOINT_RESUMED, 2);
-  CHECK_EQ(usb.BusResets().load(), 1U);
-  as_base.OnDeviceEvent(true, DeviceEvent::RESET, 0);
+  as_base.UnbindEndpoints(pool, false);
   CHECK_EQ(usb.BusResets().load(), 2U);
 }
 
-TEST(ResetCountingUsbPassesEveryEventOn)
+TEST(ResetCountingUsbForwardsPoolAndIsr)
 {
+  EndpointPool pool_a;
+  EndpointPool pool_b;
   XrDap::ResetCountingUsb<FakeClass> usb(1);
   FakeClass& as_base = usb;
-  as_base.OnDeviceEvent(true, DeviceEvent::ENDPOINT_RESUMED, 3);
+  as_base.UnbindEndpoints(pool_a, true);
   CHECK_EQ(usb.seen, 1);
+  CHECK(usb.last_pool == &pool_a);
   CHECK(usb.last_isr);
-  CHECK(usb.last_event == DeviceEvent::ENDPOINT_RESUMED);
-  CHECK_EQ(usb.last_endpoint, 3U);
-  as_base.OnDeviceEvent(false, DeviceEvent::RESET, 4);
+  as_base.UnbindEndpoints(pool_b, false);
   CHECK_EQ(usb.seen, 2);
+  CHECK(usb.last_pool == &pool_b);
   CHECK(!usb.last_isr);
-  CHECK(usb.last_event == DeviceEvent::RESET);
-  CHECK_EQ(usb.last_endpoint, 4U);
 }

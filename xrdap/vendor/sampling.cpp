@@ -187,7 +187,7 @@ FrameRing::Taken FrameRing::Take(uint8_t* dst, uint32_t limit)
     const uint16_t flen = FrameLen(pos);
     if (t.bytes + flen > limit)
     {
-      if (t.frames == 0U && flen > limit)
+      if (t.frames == 0U && flen > kMaxSubReadFrameBytes)
       {
         Pop(pos, flen);
         ++dropped_;
@@ -227,7 +227,7 @@ FrameRing::Taken FrameRing::TakeCompact(uint8_t* dst, uint32_t limit)
     const uint32_t size = head_len + flen - skip;
     if (t.bytes + size > limit)
     {
-      if (t.frames == 0U && size > limit)
+      if (t.frames == 0U && size > kMaxSubReadFrameBytes)
       {
         Pop(pos, flen);
         ++dropped_;

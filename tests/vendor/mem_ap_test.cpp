@@ -356,7 +356,8 @@ TEST(ReadDiscreteExtractsLanesAndIsolatesMidBatchFaults)
   }
 
   // Fault & parity attribution across 4 discrete u32 items (with done count)
-  auto run_fault = [](Injection inject, uint16_t expected_confirmed, uint16_t expected_done)
+  auto run_fault =
+      [](Injection inject, uint16_t expected_confirmed, uint16_t expected_done)
   {
     BurstTarget t;
     SubItem subs[4] = {};
@@ -376,8 +377,7 @@ TEST(ReadDiscreteExtractsLanesAndIsolatesMidBatchFaults)
       CHECK_EQ(Get32(out + i * 4U), ModelSwd::Value(0U, subs[i].item.base));
     }
   };
-  run_fault([](ModelSwd& swd) { swd.fail_drw = 2U; }, 0U, 2U);
-  run_fault([](ModelSwd& swd) { swd.fail_drw = 3U; }, 1U, 3U);
-  run_fault([](ModelSwd& swd) { swd.parity_drw = 2U; }, 0U, 2U);
-  run_fault(BadParityOnRdbuff, 3U, 4U);
+  run_fault([](ModelSwd& swd) { swd.fail_drw = 2U; }, 1U, 2U);
+  run_fault([](ModelSwd& swd) { swd.fail_drw = 3U; }, 2U, 3U);
+  run_fault(BadParityOnRdbuff, 0U, 1U);
 }

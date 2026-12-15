@@ -76,17 +76,37 @@ class DapVendor
   ///       this object.
   void SetUsbResetSource(const std::atomic<uint32_t>* resets) { usb_resets_ = resets; }
 
-  /// @brief 链路 t 丢了（TCP 断开、串口链路停止或太久没有请求、无线会话结束）：连接在 t
-  ///        上时，连接和采样作废 / Link t is gone (TCP closed, serial link stopped or
-  ///        silent too long, radio session ended): when the connection is on t, the
-  ///        connection and sampling lapse.
-  /// @note 任何任务，不能在中断里 / Any task, not from an interrupt.
-  void OnLinkLost(Transport t)
+  /// @brief 返回当前仍由链路 t 持有的完整状态令牌；若当前连接不处于 t 上返回 0 / Return
+  /// the
+  ///        current packed session token owned by link `t`, or 0 when `t` does not hold
+  ///        the connection.
+  /// @note 任何任务可读 / Readable from any task.
+  uint32_t LinkToken(Transport t) const
   {
-    if (connected_link_.load() == static_cast<uint32_t>(t))
+    if (t == Transport::NONE)
     {
-      Drop();
+      return 0U;
     }
+    const uint32_t cur = link_state_.load(std::memory_order_acquire);
+    return StateLink(cur) == t ? cur : 0U;
+  }
+
+  /// @brief 链路 t 上由 `token` 标识的会话丢失：仅当当前原子状态精确等于 `token` 且属于
+  ///        `t` 时原子清零并推进代数；旧会话的迟到通知绝不会误伤同一链路上的新会话 /
+  ///        Session `token` on link `t` was lost: clears the connection and bumps epoch
+  ///        only when `link_state_` still matches `token` (preventing a stale
+  ///        notification from clearing a newer session on the same link).
+  /// @note 任何任务，不能在中断里 / Any task, not from an interrupt.
+  void OnLinkLost(Transport t, uint32_t token)
+  {
+    if (t == Transport::NONE || token == 0U || StateLink(token) != t)
+    {
+      return;
+    }
+    uint32_t expected = token;
+    const uint32_t next = PackLinkState(NextEpoch(StateEpoch(token)), Transport::NONE);
+    (void)link_state_.compare_exchange_strong(expected, next, std::memory_order_acq_rel,
+                                              std::memory_order_acquire);
   }
 
   /// @brief 当前连接在哪条链路上，没有连接为 NONE / The link the connection is on, NONE
@@ -94,7 +114,7 @@ class DapVendor
   Transport ConnectedLink()
   {
     CheckUsbReset();
-    return static_cast<Transport>(connected_link_.load());
+    return StateLink(link_state_.load(std::memory_order_acquire));
   }
 
   /// @brief 下一条命令从哪条链路来 / Which link the next command comes from.
@@ -139,20 +159,45 @@ class DapVendor
 
   Vendor::MemAp mem_;
 
+  static constexpr uint32_t kLinkMask = 0x7U;
+  static constexpr uint32_t kEpochShift = 3U;
+  static constexpr uint32_t kEpochMask = 0x1FFFFFFFU;
+  static_assert(static_cast<uint32_t>(Transport::CONSOLE) <= kLinkMask,
+                "Transport enum exceeds 3-bit link field");
+
+  static constexpr uint32_t NextEpoch(uint32_t epoch)
+  {
+    const uint32_t next = (epoch + 1U) & kEpochMask;
+    return next == 0U ? 1U : next;
+  }
+
+  static constexpr uint32_t PackLinkState(uint32_t epoch, Transport t)
+  {
+    return (epoch << kEpochShift) | (static_cast<uint32_t>(t) & kLinkMask);
+  }
+
+  static constexpr Transport StateLink(uint32_t state)
+  {
+    return static_cast<Transport>(state & kLinkMask);
+  }
+
+  static constexpr uint32_t StateEpoch(uint32_t state) { return state >> kEpochShift; }
+
   /// 当前这条命令从哪条链路来，Executor 在执行前设置；只在 DAP 执行上下文里读写 /
   /// Which link the current command came from, set by the Executor before it runs; read
   /// and written in the DAP execution context only.
   Transport current_link_ = Transport::NONE;
-  /// DAP_Connect 成功的链路，NONE 表示没有连接 / The link whose DAP_Connect succeeded,
-  /// NONE when not connected.
-  std::atomic<uint32_t> connected_link_{static_cast<uint32_t>(Transport::NONE)};
-  /// 链路代数：连接作废（DAP_Disconnect、链路丢了、USB 复位）就加一，采样记着开始时的
-  /// 代数，变了就停 / Link epoch: incremented whenever the connection lapses
-  /// (DAP_Disconnect, link lost, USB reset); sampling remembers the epoch it started in
-  /// and stops once it changes.
-  std::atomic<uint32_t> epoch_{1U};
-  /// 连接成功时的代数 / The epoch at the successful connection.
-  uint32_t connected_epoch_ = 0U;
+  /// 低 3 位为当前连接链路（NONE=0），高 29 位为非零单调递增会话代数；用单一 32 位原子
+  /// 状态的 CAS 保证跨任务断链通知只作废同一代的对应链路 / Low 3 bits hold the active
+  /// Transport (NONE=0); upper 29 bits hold a non-zero epoch. Single-word CAS prevents a
+  /// stale cross-task OnLinkLost from clearing a newer session on another link.
+  std::atomic<uint32_t> link_state_{PackLinkState(1U, Transport::NONE)};
+  /// 本次 DAP_Connect 建立时的完整状态字（含代数与链路，仅执行上下文读写）/ Packed link
+  /// state at DAP_Connect (executor context only).
+  uint32_t connected_state_ = 0U;
+  /// 分包 SUB_START 暂存条目所属的会话状态字（仅执行上下文读写）/ Packed link state
+  /// owning staged SUB_START items (executor context only).
+  uint32_t staged_state_ = 0U;
   const std::atomic<uint32_t>* usb_resets_ = nullptr;
   uint32_t usb_reset_base_ = 0U;
   /// 最近一次成功的 SUB_START 要的是紧凑帧 / The last successful SUB_START asked for
@@ -200,6 +245,12 @@ class DapVendor
 
  private:
   static bool KeepSampling(void* ctx, uint32_t epoch);
+
+  void ClearStagedState()
+  {
+    staged_state_ = 0U;
+    sampler_.ClearStaged();
+  }
 
   bool HandleVendor(uint8_t cmd, const uint8_t* req, uint16_t len, uint8_t* resp,
                     uint16_t cap, uint16_t& out);

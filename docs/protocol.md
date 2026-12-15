@@ -185,7 +185,7 @@ n 为 0 时直接访问 `base + final_off`。base 为 0 是合法的（Cortex-M 
 | 0 | 1 | 0x80 |
 | 1 | 1 | 整体状态 |
 | 2 | 1 | 协议版本，当前为 2 |
-| 3 | 4 | 功能位：bit0 READ，bit1 WRITE，bit2 采样，bit3 8 字节访问，bit4 Wi-Fi 配置（0x86），bit5 有控制口（3.7.1），bit6 支持紧凑帧（3.5）；XRDAP-ESP 为 0x7F，XRDAP-CH32 为 0x6F，XRDAP-F103C8 为 0x4F（不支持紧凑帧的旧固件分别为 0x3F 或 0x1F、0x2F、0x0F） |
+| 3 | 4 | 功能位：bit0 READ，bit1 WRITE，bit2 采样，bit3 8 字节访问，bit4 Wi-Fi 配置（0x86），bit5 有控制口（3.7.1），bit6 支持紧凑帧（3.5），bit7 支持分包 SUB_START（3.4）；XRDAP-ESP 为 0xFF（无 Wi-Fi 配置时 0xEF），XRDAP-CH32 为 0xEF，XRDAP-F103C8 为 0xCF（不支持分包 SUB_START 的旧固件分别为 0x7F/0x6F/0x4F，不支持紧凑帧的旧固件为 0x3F/0x1F/0x2F/0x0F） |
 | 7 | 2 | 一个请求或一次采样最多的条目数：32 |
 | 9 | 1 | 最大解引用深度：8 |
 | 10 | 4 | 环形缓冲字节数：XRDAP-ESP 为 16384（ESP32-S2 为 4096），XRDAP-F103C8 和 XRDAP-CH32 为 4096（CH32V305 和 CH32V208 板为 2048） |
@@ -207,20 +207,21 @@ n 为 0 时直接访问 `base + final_off`。base 为 0 是合法的（Cortex-M 
 
 #### 0x83 SUB_START
 
-一条命令带全部配置，检查通过就开始采样。探针不保存“已配置未开始”的状态。
+支持单包发送（`MORE=0`、`APPEND=0`），也可在探针 INFO 功能位 bit7（分包 `SUB_START`）置位时分多包发送条目列表：不带 `MORE` 时检查通过立即开始采样，带 `MORE` 时仅暂存条目，最后一包不带 `MORE` 触发开始采样。
 
 请求：`83 period_us(4) flags(1) count(2) (item div(2) phase(2))…`
 
-- period_us：节拍周期，大于 0。
-- flags：bit0 为 0 时缓冲满后覆盖最旧的帧，为 1 时丢弃新帧；bit1 为 1 时 SUB_READ 用紧凑帧（3.5 节，探针的 INFO 功能位 bit6 为 1 时才能用，不支持的探针回 0x01）；其余位必须为 0。
-- count：1 到 32。
+- period_us：节拍周期，大于 0；分多包时以最后一条 `MORE=0` 的包为准。
+- flags：bit0 为 0 时缓冲满后覆盖最旧的帧，为 1 时丢弃新帧；bit1 为 1 时 SUB_READ 用紧凑帧（3.5 节，探针的 INFO 功能位 bit6 为 1 时才能用，不支持的探针回 0x01）；bit2（`MORE`）为 1 表示后面还有分包，仅暂存本次条目并返回 `0x00`；bit3（`APPEND`）为 1 表示追加到已暂存条目之后，为 0 表示丢弃先前暂存重新开始（单独使用 `APPEND=1` 但没有已暂存条目时返回 `0x02`）；bit4..7 必须为 0。
+- count：本包条目数，默认上限 32（跨分包累加总数和单包上限均受 INFO 报告的最多条目数约束）。
 
 响应：`83 状态`
 
-- 采样中再发 SUB_START 返回 0x02，正在进行的采样不受影响。
-- 参数非法返回 0x01；条目超过 32 个、用到超过 8 个 AP、所有条目都到期的一帧加 2 字节长度头大于缓冲时返回 0x03。
+- 采样中再发 SUB_START 返回 0x02，正在进行的采样不受影响。`APPEND=1` 时若没有已暂存条目也返回 0x02。
+- 参数非法返回 0x01；条目超过上限、用到超过 8 个 AP、同一节拍最坏调度帧加上长度头大于缓冲或超过单次 `SUB_READ` 可投递空间时返回 0x03。
 - 本会话没有 `DAP_Connect`，或读某个 AP 的 CSW 失败返回 0x04。
-- 成功时清空缓冲和两个计数器，节拍序号从 0 开始，第 0 拍立即采样。
+- 任一 `SUB_START` 返回非 0x00（采样中除外）或收到 `SUB_CTRL`（停止/清空）都会清空已暂存条目。
+- 最终 `MORE=0` 成功时清空缓冲和两个计数器，节拍序号从 0 开始，第 0 拍立即采样。
 
 探针不估计每帧耗时，也不因为周期太短拒绝。能否跟上只在运行时看：跳过节拍数、缓冲丢帧数和缓冲里剩余的字节数，都在每次 SUB_READ 的响应头里（3.5 节）。
 
@@ -375,13 +376,20 @@ SUB_START 的 flags bit1 为 1 时，SUB_READ 的帧改用紧凑编码，直到�
 
 ### 3.7.1 控制口
 
-设置类请求（上面的 Wi-Fi 操作和 8.3 节的无线操作）不经 DAP，走探针的控制口；Wi-Fi 操作也可以用 `0x86`。请求是 `op(1) + 载荷`，应答是 `op(1) + 状态(1) + 载荷`；Wi-Fi 操作的 `op` 和载荷与 `0x86` 相同，只是请求没有 `86` 字节，应答第 1 字节是 `op`。控制请求由探针的执行上下文与 DAP 命令一件一件处理，没有连接，也不影响 DAP 的连接和采样。探针没有这个操作时应答状态 `0xF2`（控制口自己的“不支持”）；`0xF0` 到 `0xFF` 留给控制口，各探针自己的操作用低位状态码。空请求不算操作：USB 上 SEND 被 STALL，TCP 上帧头无效、连接被关闭（第 2 节），串口上应答 `00 F1`（状态 `0xF1`：请求格式不对）。
+设置类请求（上面的 Wi-Fi 操作 `0x00..0x0F`、8.3 节的无线操作 `0x10..0x3F`、以及通用诊断与串口操作 `0x40..0x4F`）不经 DAP，走探针的控制口；Wi-Fi 操作也可以用 `0x86`。请求是 `op(1) + 载荷`，应答是 `op(1) + 状态(1) + 载荷`；Wi-Fi 操作的 `op` 和载荷与 `0x86` 相同，只是请求没有 `86` 字节，应答第 1 字节是 `op`。控制请求由探针的执行上下文与 DAP 命令一件一件处理，没有连接，也不影响 DAP 的连接和采样。探针没有这个操作时应答状态 `0xF2`（控制口自己的“不支持”）；`0xF0` 到 `0xFF` 留给控制口，各探针自己的操作用低位状态码。空请求不算操作：USB 上 `wLength == 0` 的 SEND 经执行上下文应答 `00 F1`（状态 `0xF1`：请求格式不对），TCP 上帧头无效、连接被关闭（第 2 节），串口上应答 `00 F1`。
 
 | 链路 | 怎么发 |
 |---|---|
-| USB | 对 DAP 接口发厂商控制传输：`bmRequestType 0x41 bRequest 0x01` 发请求（OUT 数据阶段）；`0xC1 / 0x02` 取应答（IN，应答没好时返回 0 字节，稍后重试）。一次一个请求，取走应答前再发请求会被 STALL；请求不能超过设备 EP0 的 OUT 缓冲（CH32 上是 64 字节，更长的 SEND 被 STALL），主机在 SEND 被拒时要换办法（Wi-Fi 保存请求超过时回退到 `0x86`） |
+| USB | 对 DAP 接口发厂商控制传输：`bmRequestType 0x41 bRequest 0x01` 发请求（OUT 数据阶段）；`0xC1 / 0x02` 取应答（IN，应答没好时返回 0 字节，稍后重试）。一次一个请求，取走应答前再发请求会被 STALL；请求不能超过设备声明的 EP0 OUT 接收缓冲容量（默认 96 字节，更长的 SEND 被 STALL），主机在 SEND 被拒时要换办法（Wi-Fi 保存请求超过时回退到 `0x86`） |
 | 串口 | 同一种帧，topic 换成 `ctrl_req`（`0x3D2538F2`）和 `ctrl_resp`（`0x31BDA5B6`），载荷布局不变（2 字节长度 + 内容）；不续串口的租期 |
 | TCP | 同一条连接，帧类型 3 为控制请求、4 为控制应答，其余同第 2 节 |
+
+通用控制口操作（`0x40..0x4F`，定义在 `xrdap/control/control.hpp`）：
+
+| op | 请求载荷 | 应答载荷（`op status` 后） |
+|---|---|---|
+| `0x40` (`kOpDiag`) | 无 | `version(1)=1`、`flags(1)`、11 个小端 u32（载荷 46 字节，含 `op status` 共 48 字节）：`free_heap`、`min_free_heap`、`uptime_ms`、`radio_tx`、`radio_rx`、`radio_err`、`uart_tx_bytes`、`uart_rx_bytes`、`uart_tx_drop`、`uart_rx_drop`、`uart_retries` |
+| `0x41` (`kOpUartConfig`) | 无（查询），或 `data_bits(1) parity(1) stop_bits(1) baud(4 LE) line_state(1)`（设置，载荷 8 字节，含 `op` 共 9 字节） | `data_bits(1) parity(1) stop_bits(1) baud(4 LE) line_state(1) flags(1)`（成功载荷 9 字节，含 `op status` 共 11 字节） |
 
 固件的 `0x86` 仍然保留，新的上位机在有控制口的链路上优先用控制口。
 
@@ -614,19 +622,31 @@ USB 全速的 Bulk 包是 64 字节。请求长度正好是 64 的整数倍（12
 
 | 字节 | 内容 |
 |---|---|
-| 0 | 类型：1 COMMAND，2 ANSWER，3 PING，4 PONG，5 HELLO，6 CONTROL，7 CHANNEL，8 CHANNEL_ACK |
+| 0 | 类型：1 COMMAND，2 ANSWER，3 PING，4 PONG，5 HELLO，6 CONTROL，7 CHANNEL，8 CHANNEL_ACK，9 UART_DATA，10 UART_ACK，11 UART_CONFIG，12 UART_CONFIG_ACK |
 | 1 | 序号；ANSWER、PONG 与对应的请求相同 |
 | 2 | 分片序号 |
 | 3 | 分片数 |
 | 4..5 | 消息总长，小端 |
 
-一条消息（DAP 命令、控制请求或应答）至多 1024 字节，按 fragment = 最大包长 - 6 字节分片：总长 total 的消息分成 max(1, ⌈total / fragment⌉) 片，第 i 片载有第 i × fragment 字节起的至多 fragment 字节。接收方只接受同一（序号、分片数、总长）的所有分片都到齐、每片长度恰好正确的消息。PING、PONG 只有一片，载荷是 2 字节小端会话号。CHANNEL、CHANNEL_ACK 只有一片，载荷是 2 字节小端会话号加 1 字节信道索引（8.4 节）；CHANNEL_ACK 的序号与对应的 CHANNEL 相同。
+一条消息（DAP 命令、控制请求或应答）至多 1024 字节，按 fragment = 最大包长 - 6 字节分片：总长 total 的消息分成 max(1, ⌈total / fragment⌉) 片，第 i 片载有第 i × fragment 字节起的至多 fragment 字节。接收方只接受同一（序号、分片数、总长）的所有分片都到齐、每片长度恰好正确的消息。PING、PONG 只有一片，载荷是 2 字节小端会话号；主机发送的 PING 可选追加第 3 字节 `flags`（bit0 `0x01 = RENEW_ONLY`，其余位必须为 0），置位时远端只在该会话号仍活跃时续租，若已丢失或会话号不同则保持当前租约不变并在 PONG 中回报自身当前持有的会话号（如 0），供主机检测远端重启/过期并在重建会话前同步重置双方串口状态。CHANNEL、CHANNEL_ACK 只有一片，载荷是 2 字节小端会话号加 1 字节信道索引（8.4 节）；CHANNEL_ACK 的序号与对应的 CHANNEL 相同。
 
 HELLO 只在配对时使用：`05`、自己的 12 字节芯片 UID、目前听到的对方 UID（还没听到时为 0）。
 
+无线串口子信道（`Kind 9..12`，均单包不分片，`index = 0, count = 1`）：
+- `9 UART_DATA`：载荷 `[seq:u16][ack:u16][rx_credit:u16][flags:u8][rsv:u8][bytes...]`（单包数据上限 `min(512, MaxPayload() - 14)`）；外层头 `seq` 填 `seq & 0xFF`。
+- `10 UART_ACK`：载荷 `[ack:u16][rx_credit:u16][flags:u8][rsv:u8]`（6 字节）；外层头 `seq` 填 `ack & 0xFF`。
+- `11 UART_CONFIG`：载荷 `[cfg_seq:u8][data_bits:u8][parity:u8][stop_bits:u8][baud:u32][line_state:u8]`（9 字节）；外层头 `seq` 填 `cfg_seq`，`line_state` 仅允许 bit0（DTR）与 bit1（RTS）。
+- `12 UART_CONFIG_ACK`：载荷 `[cfg_seq:u8][status:u8][applied_baud:u32]`（6 字节）；外层头 `seq` 填 `cfg_seq`。
+
+无线串口规则：
+- `UART_DATA` / `UART_ACK` 的 `flags` 位：bit0（`0x01`）为 `ACK_VALID`（表示本包 `ack` 携带有效累积确认号），bit1（`0x02`）为 `RESET`（会话重同步），bit2（`0x04`）为 `ACK_REQ`（请求立即回 ACK）；bit3..7 和保留字节 `rsv` 必须为 0，非零保留位/保留字节必须丢弃。
+- `seq` / `ack` 采用回绕安全的 16 位算术（新无线会话从 0 开始）。发送端按单包在途停等发送，仅当 `ack == inflight_seq + 1`（mod 65536）时才确认当前在途包；接收方只有收到 `diff(packet.seq, rx_expected_seq) == 0`（或 `diff > 0` 且带 `RESET`）才写入串口并推进 `rx_expected_seq`；重复包（`diff < 0`）仅触发 ACK，乱序未来包丢弃载荷并回报当前期望序号。发送端每 15 ms（远端额外错开 3.5 ms）重传，至多 20 次后温和丢弃该包；无数据发送时独立 `UART_ACK` 受 1 ms 节流约束，除非对端置位 `ACK_REQ` 或本地信用恢复越过低/高水位。
+- `rx_credit` 填发送本包一方串口接收缓冲当前剩余字节数；对端不得发送超过对方通告 `rx_credit` 的载荷，当对方 `rx_credit == 0` 时发送端每 50 ms 发一次带 `ACK_REQ` 的零流控探测，持续 200 ms 无信用时丢弃暂存待发字节。
+- `UART_CONFIG` 采用单次在途 15 ms 重传（至多 20 次），直至收到匹配 `cfg_seq` 的 `UART_CONFIG_ACK`；接收方按 `(cfg_seq, config)` 去重：重传返回缓存的 `status` 和 `applied_baud`，序号推进、参数变化或合法回绕时应用参数并回 `UART_CONFIG_ACK`。
+
 ### 8.2 会话
 
-会话以主机取的 16 位非零会话号命名。主机在会话的第一条命令前发带新会话号的 PING，远端以 PONG 应答；1 s 没有命令时发心跳 PING；`DAP_Disconnect` 或电脑 5 s 没有命令时发会话号为 0 的 PING 结束会话。远端收到会话号为 0 或新的会话号、或 3 s 没有主机的包时结束会话（执行命令的时间不算，命令执行完重新计时），清掉缓存的应答，连接在无线上时连接和采样作废。会话外的 COMMAND 和 CONTROL 不执行、不应答。
+会话以主机取的 16 位非零会话号命名。主机在会话的第一条命令（或活跃无线串口初次建链）前发不带 `RENEW_ONLY` 的 PING，远端以 PONG 应答；1 s 没有命令时探测 `RENEW_ONLY` 心跳 PING：若远端支持扩展协议且返回 `PONG`，本会话锁定 `RENEW_ONLY`；若远端为仅支持 2 字节 PING 的旧固件且尚未观察到 Kind 9..12 UART 包，主机在首次探测超时后自动回退为传统 2 字节 PING（无线串口子信道本身要求双端均升级至支持 Kind 9..12 与 `RENEW_ONLY` PING 的固件）。若常规情况下收到 `DAP_Disconnect` 或电脑 5 s 没有命令且无线串口未处于活跃状态，则发会话号为 0 的 PING 结束会话。只要无线串口子信道处于活跃状态，主机即可在没有 `DAP_Connect` 时独立发起并维持无线会话，持续刷新 5 s 空闲计时（不推迟 1 s 心跳），并在 `DAP_Disconnect` 后保持该无线会话直到串口停用；若对端离线，无线串口周期性试探并在未在线时回落本地串口。远端收到会话号为 0 或未带 `RENEW_ONLY` 的新会话号、或 3 s 没有主机的包时结束会话（执行命令的时间不算，命令执行完重新计时），清掉缓存的应答并重置串口状态，连接在无线上时连接和采样作废。若主机持原有会话号重连或发心跳（`RENEW_ONLY`）收到远端在 PONG 中回报 `0` 或不同会话号，主机会轮换到新的非零会话号、重置自身串口状态并以普通 PING 重新握手，确保两端在恢复 UART 收发前状态一致。会话外的 COMMAND 和 CONTROL 不执行、不应答。
 
 主机发出命令后等应答：第一次等 3 ms 加命令的预计执行时间，之后每次重发等待加倍，至多 200 ms，总共至多 1 s 加执行时间；每收到一个应答分片再多等 3 ms。预计执行时间是命令自己的等待（`DAP_Delay`，以及 `DAP_SWJ_Pins` 的等待，后者至多算 3 s）加上它的 SWD 事务按转发过的 `DAP_SWJ_Clock`（还没有时按 500 kHz）算的时间的两倍，`DAP_ResetTarget`、`DAP_QueueCommands` 和 `DAP_ExecuteCommands` 再多算 0.5 s，合计至多 3 s；控制请求按 250 ms 算，对方可能正在写 Flash。远端保留最后一个应答，同序号的命令用缓存应答，不再执行。主机发射时听不到应答，所以远端等这一串分片结束（到了最后一片，或 3 ms 没有下一片）才执行和应答；已拼齐的命令重发时，到了一片就用缓存再答一次。
 

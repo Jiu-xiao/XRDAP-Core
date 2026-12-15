@@ -105,9 +105,22 @@ class HostSession
   /// @return 新会话开始，应先发 PING(id) 时为 true / true when a new session begins and
   ///         a PING(id) must go first.
   bool OnCommand(uint32_t now_us);
+  /// @brief 轮换到新的非零会话号（远端重启/租约重建时同步重置）/ Rotate to a fresh
+  ///        non-zero session id when rebuilding after a remote reboot or lease loss.
+  void Rotate();
   /// @brief 转发的命令发出去了，推迟心跳 / A forwarded command went out; defers the
   ///        heartbeat.
   void OnSent(uint32_t now_us) { sent_us_ = now_us; }
+  /// @brief 会话内活动（如无线串口）刷新空闲计时，不新建会话也不推迟 1 s 心跳 / Refresh
+  ///        the idle timer on in-session activity (such as wireless UART) without
+  ///        starting a session or deferring the 1 s heartbeat.
+  void Touch(uint32_t now_us)
+  {
+    if (session_ != 0U)
+    {
+      command_us_ = now_us;
+    }
+  }
   /// @brief 会话结束（DAP_Disconnect）/ The session ends (DAP_Disconnect).
   /// @return 有会话要结束、应发 PING(0) 时为 true / true when a session ends and PING(0)
   ///         must go out.

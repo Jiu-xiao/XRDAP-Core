@@ -167,8 +167,17 @@ TEST(radio_ping)
   const uint8_t n = BuildPing(kPing, 4, 0xBEEF, p);
   CHECK_EQ(n, 8);
   uint16_t session = 0;
+  bool renew_only = true;
   CHECK(ParsePing(p, n, session) && session == 0xBEEF);
+  CHECK(ParsePing(p, n, session, renew_only) && session == 0xBEEF && !renew_only);
   CHECK(!ParsePing(p, n - 1, session));
+
+  const uint8_t n2 = BuildPing(kPing, 5, 0x1234, p, true);
+  CHECK_EQ(n2, 9);
+  CHECK(ParsePing(p, n2, session, renew_only) && session == 0x1234 && renew_only);
+  CHECK(!ParsePing(p, n2, session));  // 2-arg remains strict 2-byte PING/PONG
+  p[8] = 0x02U;                       // non-zero reserved flag bit must be rejected
+  CHECK(!ParsePing(p, n2, session, renew_only));
 }
 
 // R1..R5，时间按 32 位回绕 / R1..R5, with time wrapping at 32 bits.
@@ -294,6 +303,32 @@ TEST(radio_channel_packet)
   CHECK(ParseChannel(packet, 9, session, channel));
   CHECK(session == 0x1234 && channel == 150);
   CHECK(!ParseChannel(packet, 8, session, channel));
+  CHECK(!ParseChannel(nullptr, 9, session, channel));
+
+  uint8_t ack[16];
+  CHECK_EQ(BuildChannel(kChannelAck, 7, 0x1234, 150, ack), 9);
+  CHECK(ParseChannel(ack, 9, session, channel));
+  CHECK(session == 0x1234 && channel == 150);
+
+  uint8_t bad_kind[16];
+  std::memcpy(bad_kind, packet, 9);
+  bad_kind[0] = kPing;
+  CHECK(!ParseChannel(bad_kind, 9, session, channel));
+
+  uint8_t bad_frag[16];
+  std::memcpy(bad_frag, packet, 9);
+  bad_frag[2] = 1U;
+  CHECK(!ParseChannel(bad_frag, 9, session, channel));
+
+  uint8_t bad_count[16];
+  std::memcpy(bad_count, packet, 9);
+  bad_count[3] = 2U;
+  CHECK(!ParseChannel(bad_count, 9, session, channel));
+
+  uint8_t bad_len[16];
+  std::memcpy(bad_len, packet, 9);
+  bad_len[4] = 4U;
+  CHECK(!ParseChannel(bad_len, 9, session, channel));
 }
 
 // 频点：0.5 MHz 一格，2402.0–2481.5 MHz，越界落到 F；F 是 2448.5 MHz / Frequencies: 0.5

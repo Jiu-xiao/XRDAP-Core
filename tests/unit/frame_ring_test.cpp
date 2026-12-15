@@ -42,6 +42,16 @@ TEST(TakeNeverSplitsAFrame)
   // 帧的总长不超过上限：正好等于时放得下 / The frames total at most the limit: exactly
   // the limit fits.
   CHECK_EQ(r.Take(out, 10).frames, 1U);
+
+  // TakeCompact 同样在首帧超过当前 limit 但未超协议上限时保留队列不丢帧 /
+  // TakeCompact also preserves deliverable head frames when limit is smaller.
+  uint8_t cf[15] = {};
+  r.Push(cf, sizeof(cf), true, 1U, false);
+  const auto compact_none = r.TakeCompact(out, 10U);
+  CHECK_EQ(compact_none.frames, 0U);
+  CHECK_EQ(compact_none.remaining, 15U);
+  CHECK_EQ(compact_none.dropped, 0U);
+  CHECK_EQ(r.TakeCompact(out, sizeof(out)).frames, 1U);
 }
 
 TEST(FullRingDropsNewFrameWhenAsked)

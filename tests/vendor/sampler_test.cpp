@@ -264,7 +264,7 @@ TEST(NoTickNoFrame)
   CHECK_EQ(r.Tick(0U).frames, 0U);
 }
 
-TEST(DiscretePipelineAndCswSelectCacheCutSwdTransactions)
+TEST(DiscreteReadsAndCswSelectCacheCutSwdTransactions)
 {
   // 1x u32 steady-state tick: 2 SWD transfers (DRW, RDBUFF); SELECT, CSW & TAR cached
   {
@@ -317,7 +317,7 @@ TEST(DiscretePipelineAndCswSelectCacheCutSwdTransactions)
     CHECK_EQ(Get32(r.frame + kValues), ModelSwd::Value(0U, kAddr));
   }
 
-  // 8x and 16x discrete u32 steady-state ticks: 2N + 1 SWD transfers (17 and 33)
+  // 8x and 16x discrete u32 steady-state ticks: 3N SWD transfers (24 and 48)
   auto check_discrete_n = [](uint16_t n, unsigned expected_tx)
   {
     Rig r;
@@ -354,11 +354,11 @@ TEST(DiscretePipelineAndCswSelectCacheCutSwdTransactions)
                ModelSwd::Value(0U, kAddr + i * 64U));
     }
   };
-  check_discrete_n(8U, 17U);
-  check_discrete_n(16U, 33U);
+  check_discrete_n(8U, 24U);
+  check_discrete_n(16U, 48U);
 
-  // DRW fault and DRW parity error inside 4-item discrete pipeline never re-read posted addresses
-  for (bool use_parity : {false, true})
+  // DRW fault inside 4-item discrete ReadDiscrete leaves earlier items valid and never
+  // re-reads the faulting item (ADIv5 strict TAR -> DRW -> RDBUFF per item).
   {
     Rig r;
     std::vector<Item> items;
@@ -370,29 +370,15 @@ TEST(DiscretePipelineAndCswSelectCacheCutSwdTransactions)
     (void)r.SampleNow();
     const unsigned reads_before = r.swd.memory_reads.load();
     r.swd.addresses.clear();
-    if (use_parity)
-    {
-      r.swd.parity_drw = r.swd.drw_attempts + 2U;  // DRW[1] parity error after posting item 1
-    }
-    else
-    {
-      r.swd.fail_drw = r.swd.drw_attempts + 3U;  // item 0 ok, DRW[2] fault after posting item 2
-    }
+    r.swd.fail_drw = r.swd.drw_attempts +
+                     3U;  // items 0 & 1 complete, DRW[2] faults before memory read
     (void)r.Tick();
-    if (use_parity)
-    {
-      CHECK_EQ(r.frame[kBitmap], 0x03U);  // item 0 + item 1 marked failed, neither re-read
-      CHECK_EQ(r.swd.memory_reads.load() - reads_before, 4U);
-      CHECK_EQ(Get32(r.frame + kValues + 8U), ModelSwd::Value(0U, kAddr + 128U));
-      CHECK_EQ(Get32(r.frame + kValues + 12U), ModelSwd::Value(0U, kAddr + 192U));
-    }
-    else
-    {
-      CHECK_EQ(r.frame[kBitmap], 0x06U);  // item 1 + item 2 marked failed, neither re-read
-      CHECK_EQ(r.swd.memory_reads.load() - reads_before, 3U);  // fail_drw=3 failed before target read of item 2
-      CHECK_EQ(Get32(r.frame + kValues), ModelSwd::Value(0U, kAddr));
-      CHECK_EQ(Get32(r.frame + kValues + 12U), ModelSwd::Value(0U, kAddr + 192U));
-    }
+    CHECK_EQ(r.frame[kBitmap], 0x04U);
+    CHECK_EQ(r.swd.memory_reads.load() - reads_before, 3U);
+    CHECK_EQ(Get32(r.frame + kValues), ModelSwd::Value(0U, kAddr));
+    CHECK_EQ(Get32(r.frame + kValues + 4U), ModelSwd::Value(0U, kAddr + 64U));
+    CHECK_EQ(Get32(r.frame + kValues + 8U), 0U);
+    CHECK_EQ(Get32(r.frame + kValues + 12U), ModelSwd::Value(0U, kAddr + 192U));
   }
 
   // Stop() + intervening MemAp command invalidates cached SELECT and CSW
@@ -428,11 +414,14 @@ TEST(DiscretePipelineAndCswSelectCacheCutSwdTransactions)
     const auto got_max = r.Tick(1U);  // tick 0xFFFFFFFFU
     CHECK_EQ(got_max.frames, 1U);
     CHECK_EQ(Get32(r.frame), 0xFFFFFFFFU);
-    CHECK_EQ(got_max.bytes, 15U);  // item 0 due (UINT32_MAX % 3 == 0), item 1 (phase=1) NOT due
+    CHECK_EQ(got_max.bytes,
+             15U);  // item 0 due (UINT32_MAX % 3 == 0), item 1 (phase=1) NOT due
   }
 
-  // Failed items leave strictly zero payload (no stale bytes from wrapped non-zero FrameRing slots)
-  auto fill_ring = [](Rig& r) {
+  // Failed items leave strictly zero payload (no stale bytes from wrapped non-zero
+  // FrameRing slots)
+  auto fill_ring = [](Rig& r)
+  {
     for (unsigned i = 0U; i < 1200U; ++i)
     {
       (void)r.Tick();
@@ -465,7 +454,8 @@ TEST(DiscretePipelineAndCswSelectCacheCutSwdTransactions)
     CHECK_EQ(Get32(r.frame + kValues + 4U), 0U);
   }
   {
-    // ReadItem single failure (null pointer chain) leaves zero payload after wrapped non-zero reads
+    // ReadItem single failure (null pointer chain) leaves zero payload after wrapped
+    // non-zero reads
     Rig r;
     Item ptr = WordAt(0x20000008U);
     ptr.n = 1U;
@@ -479,5 +469,75 @@ TEST(DiscretePipelineAndCswSelectCacheCutSwdTransactions)
     (void)r.Tick();
     CHECK_EQ(r.frame[kBitmap], 0x02U);
     CHECK_EQ(Get32(r.frame + kValues + 4U), 0U);
+  }
+  {
+    // Sampling AP 0xFF must not collide with cached_ap_ uninitialized sentinel (both
+    // SampleFast and generic SampleTick paths).
+    struct SwdAp255Proxy final : public LibXR::Debug::Swd
+    {
+      ModelSwd inner;
+      uint32_t last_seen_apsel = 0U;
+
+      LibXR::ErrorCode SetClockHz(uint32_t hz) override { return inner.SetClockHz(hz); }
+      void Close() override { inner.Close(); }
+      LibXR::ErrorCode EnterSwd() override { return inner.EnterSwd(); }
+      LibXR::ErrorCode LineReset() override { return inner.LineReset(); }
+      void IdleClocks(uint32_t cycles) override { inner.IdleClocks(cycles); }
+      LibXR::ErrorCode SeqWriteBits(uint32_t bits, const uint8_t* data) override
+      {
+        return inner.SeqWriteBits(bits, data);
+      }
+      LibXR::ErrorCode SeqReadBits(uint32_t bits, uint8_t* data) override
+      {
+        return inner.SeqReadBits(bits, data);
+      }
+      LibXR::ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                                LibXR::Debug::SwdProtocol::Response& resp) override
+      {
+        if (req.port == LibXR::Debug::SwdProtocol::Port::DP && req.addr2b == 2U &&
+            !req.rnw)
+        {
+          last_seen_apsel = req.wdata >> 24U;
+          LibXR::Debug::SwdProtocol::Request mapped = req;
+          if (last_seen_apsel == 0xFFU)
+          {
+            mapped.wdata = (mapped.wdata & 0x00FFFFFFU) | (1U << 24U);
+          }
+          return inner.Transfer(mapped, resp);
+        }
+        return inner.Transfer(req, resp);
+      }
+    };
+
+    SwdAp255Proxy proxy;
+    MemAp mem(proxy);
+    Sampler sampler(mem, +[](void*, uint32_t) { return true; }, nullptr);
+    NullTimer timer;
+    uint8_t frame[64] = {};
+
+    // 1. SampleFast kSingleWord path on AP 0xFF
+    const Item ap255_word = WordAt(kAddr, 0xFFU);
+    const auto req1 = XrDapTest::SubStart(kPeriodUs, 0U, {ap255_word});
+    const XrDap::Vendor::SubItemList l1 = {req1.data() + 8U, req1.data() + req1.size(),
+                                           1U};
+    CHECK_EQ(sampler.Start(l1, kPeriodUs, false, 1U), 0x00U);
+    sampler.Sample(timer);
+    const auto g1 = sampler.TakeFrames(frame, sizeof(frame), false);
+    CHECK_EQ(g1.frames, 1U);
+    CHECK_EQ(proxy.last_seen_apsel, 0xFFU);
+    CHECK_EQ(frame[kBitmap], 0x00U);
+    CHECK_EQ(Get32(frame + kValues), ModelSwd::Value(1U, kAddr));
+
+    // 2. Generic SampleTick path (div = 2 disables SampleFast) on AP 0xFF
+    const auto req2 = XrDapTest::SubStart(kPeriodUs, 0U, {ap255_word}, {2U});
+    const XrDap::Vendor::SubItemList l2 = {req2.data() + 8U, req2.data() + req2.size(),
+                                           1U};
+    CHECK_EQ(sampler.Start(l2, kPeriodUs, false, 2U), 0x00U);
+    sampler.Sample(timer);
+    const auto g2 = sampler.TakeFrames(frame, sizeof(frame), false);
+    CHECK_EQ(g2.frames, 1U);
+    CHECK_EQ(proxy.last_seen_apsel, 0xFFU);
+    CHECK_EQ(frame[kBitmap], 0x00U);
+    CHECK_EQ(Get32(frame + kValues), ModelSwd::Value(1U, kAddr));
   }
 }

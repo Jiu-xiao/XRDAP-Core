@@ -88,6 +88,9 @@ class SerialLink
       return LibXR::ErrorCode::NOT_SUPPORT;
     }
     stop_.store(0U, std::memory_order_release);
+    link_token_.store(0U, std::memory_order_release);
+    active_.store(0U, std::memory_order_release);
+    request_seq_.store(0U, std::memory_order_release);
     started_ = true;
     if (starter_ != nullptr)
     {
@@ -117,7 +120,8 @@ class SerialLink
       return LibXR::ErrorCode::OK;
     }
     stop_.store(1U, std::memory_order_release);
-    exec_.LinkLost(Transport::SERIAL);
+    exec_.LinkLost(Transport::SERIAL,
+                   link_token_.exchange(0U, std::memory_order_acq_rel));
     if (exited_.Wait(kStopTimeoutMs) != LibXR::ErrorCode::OK)
     {
       return LibXR::ErrorCode::TIMEOUT;
@@ -223,21 +227,38 @@ class SerialLink
   ///        采样随之停止 / Check the lease: a serial port has no connect or disconnect,
   ///        so no request within kLeaseMs counts as the link being lost, and the sampling
   ///        it started stops.
-  /// @note Poll() 每次都调用；不用 Poll()、自己读串口再 Feed() 的调用者要定期调用（比请求
-  ///       间隔短得多即可）/ Poll() calls it every pass; a caller that reads the port
-  ///       itself and uses Feed() instead of Poll() calls it regularly (much more often
-  ///       than kLeaseMs).
+  /// @note Poll() 每次都调用；不用 Poll()、自己读串口再 Feed() 的调用者必须与 Feed() 在
+  ///       同一串口任务内串行调用（不可跨任务与 Feed() 并发调用）/ Poll() calls it every
+  ///       pass; a caller using Feed() directly must call CheckLease() serialized with
+  ///       Feed() in the same serial task.
   void CheckLease()
   {
-    if (active_.load() == 0U)
+    const uint32_t seq1 = request_seq_.load(std::memory_order_acquire);
+    if ((seq1 & 1U) != 0U || active_.load(std::memory_order_acquire) == 0U)
+    {
+      return;
+    }
+    const uint32_t token = link_token_.load(std::memory_order_acquire);
+    const uint32_t last_ms = last_request_ms_.load(std::memory_order_acquire);
+    const uint32_t seq2 = request_seq_.load(std::memory_order_acquire);
+    if (seq1 != seq2)
     {
       return;
     }
     const auto now = static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds());
-    if (now - last_request_ms_.load() > kLeaseMs)
+    if (now - last_ms > kLeaseMs)
     {
-      active_.store(0U);
-      exec_.LinkLost(Transport::SERIAL);
+      uint32_t expected = token;
+      if (expected != 0U &&
+          link_token_.compare_exchange_strong(expected, 0U, std::memory_order_acq_rel,
+                                              std::memory_order_acquire))
+      {
+        exec_.LinkLost(Transport::SERIAL, token);
+      }
+      if (request_seq_.load(std::memory_order_acquire) == seq1)
+      {
+        active_.store(0U, std::memory_order_release);
+      }
     }
   }
 
@@ -259,6 +280,8 @@ class SerialLink
     while (self->Poll())
     {
     }
+    self->exec_.LinkLost(Transport::SERIAL,
+                         self->link_token_.exchange(0U, std::memory_order_acq_rel));
     self->exited_.Post();
   }
 
@@ -273,9 +296,19 @@ class SerialLink
     }
     else
     {
-      last_request_ms_.store(static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()));
-      active_.store(1U);
-      exec_.Execute(Transport::SERIAL, req, len, resp_, MaxPacket, out);
+      request_seq_.fetch_add(1U, std::memory_order_acq_rel);
+      last_request_ms_.store(static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()),
+                             std::memory_order_release);
+      active_.store(1U, std::memory_order_release);
+      uint32_t token = 0U;
+      exec_.Execute(Transport::SERIAL, req, len, resp_, MaxPacket, out, &token);
+      link_token_.store(token, std::memory_order_release);
+      request_seq_.fetch_add(1U, std::memory_order_release);
+      if (stop_.load(std::memory_order_acquire) != 0U)
+      {
+        exec_.LinkLost(Transport::SERIAL,
+                       link_token_.exchange(0U, std::memory_order_acq_rel));
+      }
     }
     const size_t frame = FramerT::PackResponse(
         resp_, out, static_cast<uint64_t>(LibXR::Timebase::GetMicroseconds()), tx_frame_,
@@ -320,6 +353,8 @@ class SerialLink
   std::atomic<uint32_t> stop_{0U};
   std::atomic<uint32_t> last_request_ms_{0U};
   std::atomic<uint32_t> active_{0U};
+  std::atomic<uint32_t> link_token_{0U};
+  std::atomic<uint32_t> request_seq_{0U};
   LibXR::Semaphore wait_sem_{0U};
   LibXR::Semaphore read_sem_{0U};
   LibXR::Semaphore exited_{0U};

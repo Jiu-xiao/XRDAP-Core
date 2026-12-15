@@ -143,6 +143,7 @@ uint8_t SamplerCore::ApplyItems(uint16_t count, uint32_t period_us, bool stop_on
   MemAp::Access access(mem_);
   mem_.ResetCache();
   cached_ap_ = MemAp::ApState{};
+  cached_ap_set_ = false;
   cached_csw_epoch_ = mem_.CswEpoch();
   count_ = count;
   period_us_ = period_us;
@@ -361,10 +362,11 @@ void SamplerCore::SampleFast(const TickAccount::Step& step, uint64_t now)
   if (cached_csw_epoch_ != mem_.CswEpoch())
   {
     cached_ap_ = MemAp::ApState{};
+    cached_ap_set_ = false;
     cached_csw_epoch_ = mem_.CswEpoch();
   }
   MemAp::ApState& ap = cached_ap_;
-  if (ap.ap != fast_ap_)
+  if (!cached_ap_set_ || ap.ap != fast_ap_)
   {
     const ApCsw* csw = FindCsw(fast_ap_);
     ap.ap = fast_ap_;
@@ -372,6 +374,7 @@ void SamplerCore::SampleFast(const TickAccount::Step& step, uint64_t now)
     ap.valid = (csw != nullptr) && csw->valid;
     ap.written = false;
     ap.tar_valid = false;
+    cached_ap_set_ = true;
   }
 
   if constexpr (Mode == FastMode::kSingleWord)
@@ -596,13 +599,14 @@ void SamplerCore::SampleTick(const TickAccount::Step& step)
   if (cached_csw_epoch_ != mem_.CswEpoch())
   {
     cached_ap_ = MemAp::ApState{};
+    cached_ap_set_ = false;
     cached_csw_epoch_ = mem_.CswEpoch();
   }
   MemAp::ApState& ap = cached_ap_;
   for (uint16_t i = 0; i < due;)
   {
     const Item& it = items_[order[i]].item;
-    if (ap.ap != it.ap)
+    if (!cached_ap_set_ || ap.ap != it.ap)
     {
       const ApCsw* csw = FindCsw(it.ap);
       ap.ap = it.ap;
@@ -610,6 +614,7 @@ void SamplerCore::SampleTick(const TickAccount::Step& step)
       ap.valid = (csw != nullptr) && csw->valid;
       ap.written = false;
       ap.tar_valid = false;
+      cached_ap_set_ = true;
     }
     uint16_t run = 1U;
     const uint32_t addr = it.base + static_cast<uint32_t>(it.final_off);

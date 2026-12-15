@@ -66,6 +66,16 @@ bool HostSession::OnCommand(uint32_t now_us)
   return true;
 }
 
+void HostSession::Rotate()
+{
+  const uint16_t prev = session_;
+  do
+  {
+    ++next_;
+  } while (next_ == 0U || next_ == prev);
+  session_ = next_;
+}
+
 bool HostSession::OnDisconnect()
 {
   if (session_ == 0U)

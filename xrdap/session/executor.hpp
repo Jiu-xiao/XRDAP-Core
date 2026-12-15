@@ -168,15 +168,20 @@ class Executor
 
   /// @brief 别的链路：把一条命令交给执行上下文，等它执行完 / Other links: hand a command
   ///        to the execution context and wait until it has run.
+  /// @param link_token 若非空，执行完后写入链路 t 当前持有的状态令牌（无连接时为
+  /// 0），供后续
+  ///        LinkLost() 精确注销本次会话 / Optional out-parameter receiving the packed
+  ///        session token owned by link `t` after execution (0 if none), passed back to
+  ///        LinkLost().
   /// @note 链路自己的任务里调用，不能在中断里，也不能在执行上下文里（那里用
   ///       ExecuteHere）；每条链路同时只有一条在途；执行上下文要在跑 Run() / Call from
   ///       the link's own task, not from an interrupt and not from the execution context
   ///       (use ExecuteHere there); one in flight per link; the execution context must be
   ///       running Run().
   void Execute(Transport t, const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap,
-               uint16_t& out)
+               uint16_t& out, uint32_t* link_token = nullptr)
   {
-    Post(t, false, req, len, resp, cap, out);
+    Post(t, false, req, len, resp, cap, out, nullptr, nullptr, link_token);
   }
 
   /// @brief 别的任务：把一个控制请求交给执行上下文，等它处理完 / Other tasks: hand a
@@ -215,19 +220,28 @@ class Executor
   ///       Call it in the execution context only; other tasks use Execute, and calling
   ///       Execute here would wait forever for a reply.
   void ExecuteHere(Transport t, const uint8_t* req, uint16_t len, uint8_t* resp,
-                   uint16_t cap, uint16_t& out)
+                   uint16_t cap, uint16_t& out, uint32_t* link_token = nullptr)
   {
     Scope scope(*this, t);
     out = 0U;
     (void)dap_.ExecuteExternal(req, len, resp, cap, out);
+    if (link_token != nullptr)
+    {
+      *link_token = vendor_.LinkToken(t);
+    }
   }
 
-  /// @brief 链路 t 丢了（TCP 客户端关闭、串口链路停止或太久没有请求、无线会话结束）：连接
-  ///        在 t 上时，连接和采样作废 / Link t is gone (TCP client closed, serial link
-  ///        stopped or silent too long, radio session ended): when the connection is on
-  ///        t, the connection and sampling lapse.
+  /// @brief 查询链路 t 当前持有的状态令牌（无连接或连接在别的链路上时返回 0）/ Return the
+  ///        current session token owned by link `t` (0 if none).
+  uint32_t LinkToken(Transport t) const { return vendor_.LinkToken(t); }
+
+  /// @brief 链路 t 上由 `token` 标识的会话丢失（TCP
+  /// 断开、串口链路停止或太久没有请求、无线
+  ///        会话结束）：仅当 `link_state_` 仍匹配 `token` 时作废当前连接和采样 / Session
+  ///        `token` on link `t` is gone: lapses connection and sampling only when the
+  ///        active state still equals `token`.
   /// @note 任何任务，不能在中断里 / Any task, not from an interrupt.
-  void LinkLost(Transport t) { vendor_.OnLinkLost(t); }
+  void LinkLost(Transport t, uint32_t token) { vendor_.OnLinkLost(t, token); }
 
  private:
   /// 一条命令的执行范围：记下命令从哪条链路来 / The scope of one command's execution:
@@ -262,6 +276,7 @@ class Executor
     uint8_t* resp = nullptr;
     uint16_t cap = 0U;
     uint16_t* out = nullptr;
+    uint32_t* link_token = nullptr;
     LibXR::Semaphore done;
   };
 
@@ -274,7 +289,7 @@ class Executor
 
   void Post(Transport t, bool control, const uint8_t* req, uint16_t len, uint8_t* resp,
             uint16_t cap, uint16_t& out, void (*call)(void*) = nullptr,
-            void* call_ctx = nullptr)
+            void* call_ctx = nullptr, uint32_t* link_token = nullptr)
   {
     Slot& slot = slots_[SlotOf(t)];
     slot.t = t;
@@ -286,6 +301,7 @@ class Executor
     slot.resp = resp;
     slot.cap = cap;
     slot.out = &out;
+    slot.link_token = link_token;
     pending_.fetch_or(1U << SlotOf(t), std::memory_order_release);
     dap_.WakeStep(false);
     (void)slot.done.Wait(UINT32_MAX);
@@ -333,6 +349,10 @@ class Executor
       else
       {
         (void)dap_.ExecuteExternal(slot.req, slot.len, slot.resp, slot.cap, *slot.out);
+        if (slot.link_token != nullptr)
+        {
+          *slot.link_token = vendor_.LinkToken(slot.t);
+        }
       }
     }
     pending_.fetch_and(~(1U << i), std::memory_order_release);

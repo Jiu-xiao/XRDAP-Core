@@ -50,60 +50,106 @@ class ChannelPicker
                : kNoChannel;
   }
 
-  /// @brief 找到对方（第一次先扫描），需要时换到数据信道 / Find the peer (scanning first
-  ///        the first time) and move to the data channel if needed.
-  /// @return 对方在时为 true；换信道失败时留在对方所在的信道上 / true when the peer is
-  ///         there; a failed change of channel stays where the peer is.
-  bool Rendezvous()
+  /// @brief 找到对方（第一次先扫描），需要时换到数据信道（支持区分仅续租与重建）/ Find
+  ///        the peer and move to the data channel, preserving PEER_RESET when
+  ///        `renew_only` discovers a peer whose lease expired or rebooted, and recording
+  ///        whether any valid RENEW_ONLY PONG already confirmed capability.
+  typename RadioPort<RadioT>::PingResult RendezvousEx(bool renew_only = false,
+                                                      bool* renew_confirmed = nullptr,
+                                                      bool allow_legacy_confirm = false,
+                                                      bool* legacy_used = nullptr)
   {
-    if (!FindPeer())
+    using PingResult = typename RadioPort<RadioT>::PingResult;
+    bool find_legacy = false;
+    const PingResult find =
+        FindPeerEx(renew_only, renew_confirmed, allow_legacy_confirm, &find_legacy);
+    if (find != PingResult::OK)
     {
-      return false;
+      if (find_legacy && legacy_used != nullptr)
+      {
+        *legacy_used = true;
+      }
+      return find;
+    }
+    if (find_legacy && legacy_used != nullptr)
+    {
+      *legacy_used = true;
     }
     if (port_.Channel() != kControlChannel)
     {
-      return true;  // 对方还在数据信道上，接着用 / the peer is still on a data channel
+      return PingResult::OK;  // 对方还在数据信道上，接着用 / peer still on a data channel
     }
     if (LockedChannel() == kNoChannel && !channels_.Scanned())
     {
       ScanAll();
     }
     const uint8_t target = ChooseChannel();
-    if (!SwitchTo(target))
+    const bool sw_renew = renew_only && !find_legacy;
+    const bool already_confirmed = (renew_confirmed != nullptr && *renew_confirmed);
+    bool sw_legacy = false;
+    const PingResult sw =
+        SwitchToEx(target, sw_renew, renew_confirmed,
+                   sw_renew && allow_legacy_confirm && !already_confirmed, &sw_legacy);
+    if (sw_legacy && legacy_used != nullptr)
     {
-      channels_.Ban(target, NowUs64());
-      return FindPeer();
+      *legacy_used = true;
     }
-    return true;
+    if (sw == PingResult::OK)
+    {
+      return PingResult::OK;
+    }
+    channels_.Ban(target, NowUs64());
+    if (sw == PingResult::PEER_RESET)
+    {
+      return PingResult::PEER_RESET;
+    }
+    const bool post_confirmed = (renew_confirmed != nullptr && *renew_confirmed);
+    return FindPeerEx(sw_renew && !sw_legacy, renew_confirmed,
+                      sw_renew && !sw_legacy && allow_legacy_confirm && !post_confirmed,
+                      legacy_used);
   }
+
+  bool Rendezvous() { return RendezvousEx(false) == RadioPort<RadioT>::PingResult::OK; }
 
   /// @brief 会话中当前数据信道变差：拉黑它，换到下一个最好的点；不成就回 F / The data
   ///        channel turned bad during a session: ban it and move to the next best point;
-  ///        when that fails, return to F.
-  /// @return 回了 F、下一条命令要在 F 上重新建立时为 false / false when it returned to F
-  ///         and the next command has to open the session there again.
-  bool Reselect()
+  ///        when that fails, return to F (propagating PEER_RESET if the peer rebooted).
+  typename RadioPort<RadioT>::PingResult ReselectEx(bool renew_only = false,
+                                                    bool* renew_confirmed = nullptr,
+                                                    bool allow_legacy_confirm = false,
+                                                    bool* legacy_used = nullptr)
   {
+    using PingResult = typename RadioPort<RadioT>::PingResult;
     channels_.Ban(port_.Channel(), NowUs64());
     retries_.Reset();
     if (LockedChannel() != kNoChannel)
     {
-      return true;  // 锁定时不换 / a locked channel stays
+      return PingResult::OK;  // 锁定时不换 / a locked channel stays
     }
     const uint8_t from = port_.Channel();
     const uint8_t target = ChooseChannel();
-    if (SwitchTo(target))
+    stray_ = kNoChannel;
+    stray_alt_ = kNoChannel;
+    const PingResult sw = SwitchToEx(target, renew_only, renew_confirmed,
+                                     allow_legacy_confirm, legacy_used);
+    if (sw == PingResult::OK)
     {
-      return true;
+      return PingResult::OK;
     }
     channels_.Ban(target, NowUs64());
+    if (sw == PingResult::PEER_RESET)
+    {
+      return PingResult::PEER_RESET;
+    }
     if (stray_ == kNoChannel && from != kControlChannel)
     {
       NoteStray(from, session_.Session());
     }
     port_.TuneTo(kControlChannel);
-    return false;
+    return PingResult::TIMEOUT;
   }
+
+  bool Reselect() { return ReselectEx(false) == RadioPort<RadioT>::PingResult::OK; }
 
   /// 记下对方可能还留着的数据信道。对方要到沉默超时才回 F，这段时间里 F 上找不到它 / Note
   /// a data channel the peer may still be on. It returns to F only after its silence
@@ -112,6 +158,12 @@ class ChannelPicker
   {
     stray_ = channel;
     stray_session_ = session;
+  }
+
+  void NoteStrayAlt(uint8_t channel, uint16_t session)
+  {
+    stray_alt_ = channel;
+    stray_alt_session_ = session;
   }
 
   /// 记一次往返 / Note one exchange.
@@ -199,11 +251,51 @@ class ChannelPicker
   // Make the peer move to `target` from the current channel; true once both are there and
   // a PING went through. On failure the host stays on the current channel or F; the peer
   // may be on `target` already and returns to F after its silence timeout.
-  bool SwitchTo(uint8_t target)
+  typename RadioPort<RadioT>::PingResult SwitchToEx(uint8_t target,
+                                                    bool renew_only = false,
+                                                    bool* renew_confirmed = nullptr,
+                                                    bool allow_legacy_confirm = false,
+                                                    bool* legacy_used = nullptr)
   {
+    using PingResult = typename RadioPort<RadioT>::PingResult;
     if (target == port_.Channel())
     {
-      return true;
+      return PingResult::OK;
+    }
+    bool use_renew = renew_only;
+    // 在发送 CHANNEL 移动对端前，优先在本信道确认未知远端是否支持 RENEW_ONLY；若已确认则
+    // 跳过，否则使用完整 kPingBudgetUs（避免单包丢失把支持的远端误降为 LEGACY），避免旧
+    // 远端切去 target 后再忽略三字节 PING。
+    const bool already_confirmed = (renew_confirmed != nullptr && *renew_confirmed);
+    if (use_renew && allow_legacy_confirm && !already_confirmed)
+    {
+      const PingResult pre =
+          port_.PingEx(session_.Session(), port_.kPingBudgetUs, false, true);
+      if (pre == PingResult::OK)
+      {
+        if (renew_confirmed != nullptr)
+        {
+          *renew_confirmed = true;
+        }
+        allow_legacy_confirm = false;
+      }
+      else if (pre == PingResult::PEER_RESET)
+      {
+        if (renew_confirmed != nullptr)
+        {
+          *renew_confirmed = true;
+        }
+        return PingResult::PEER_RESET;
+      }
+      else if (port_.PingEx(session_.Session(), port_.kPingBudgetUs, false, false) ==
+               PingResult::OK)
+      {
+        use_renew = false;
+        if (legacy_used != nullptr)
+        {
+          *legacy_used = true;
+        }
+      }
     }
     const uint16_t session = session_.Session();
     const uint8_t from = port_.Channel();
@@ -224,58 +316,157 @@ class ChannelPicker
         continue;
       }
       port_.TuneTo(target);
-      if (port_.Ping(session, acked ? port_.kPingBudgetUs : port_.kPingOnceUs))
+      const uint32_t ping_budget = acked ? port_.kPingBudgetUs : port_.kPingOnceUs;
+      const PingResult confirmed = port_.PingEx(session, ping_budget, false, use_renew);
+      if (confirmed == PingResult::OK)
       {
-        return true;
+        if (use_renew && renew_confirmed != nullptr)
+        {
+          *renew_confirmed = true;
+        }
+        return PingResult::OK;
+      }
+      const bool allow_legacy_here =
+          allow_legacy_confirm && (renew_confirmed == nullptr || !*renew_confirmed);
+      if (confirmed == PingResult::TIMEOUT && use_renew && allow_legacy_here && acked)
+      {
+        if (port_.PingEx(session, ping_budget, false, false) == PingResult::OK)
+        {
+          if (legacy_used != nullptr)
+          {
+            *legacy_used = true;
+          }
+          return PingResult::OK;
+        }
       }
       port_.TuneTo(from);
+      if (confirmed == PingResult::PEER_RESET)
+      {
+        if (use_renew && renew_confirmed != nullptr)
+        {
+          *renew_confirmed = true;
+        }
+        return PingResult::PEER_RESET;
+      }
       if (acked)
       {
         // 对方换过去了却不通。 / The peer moved but does not answer.
         NoteStray(target, session);
-        return false;
+        return PingResult::TIMEOUT;
       }
     }
-    // 对方可能收到了 CHANNEL，只是 ACK 丢了：记下目标信道，找对方时先去那里。
-    // The peer may have got CHANNEL and only the ACK was lost: note the target, to look
-    // there first.
+    // 对方可能收到了 CHANNEL，只是 ACK 丢了：若原在 F，记录目标信道供下次先查；若已在
+    // 某条数据信道上且未收到 ACK，记录 target 为备选探测线索（ReselectEx 同时记下
+    // from）。
     if (from == kControlChannel)
     {
       NoteStray(target, session);
     }
-    return false;
+    else
+    {
+      NoteStrayAlt(target, session);
+    }
+    return PingResult::TIMEOUT;
+  }
+
+  bool SwitchTo(uint8_t target)
+  {
+    return SwitchToEx(target, false) == RadioPort<RadioT>::PingResult::OK;
   }
 
   // 找到对方。先试它可能留着的数据信道；同一个会话时它留在那里，别的会话号让它结束旧会话
   // 回 F。再试 F。
   // Find the peer. First the data channel it may have stayed on: with the same session it
   // stays there, and another id makes it end the old session and return to F. Then F.
-  bool FindPeer()
+  typename RadioPort<RadioT>::PingResult FindPeerEx(bool renew_only,
+                                                    bool* renew_confirmed = nullptr,
+                                                    bool allow_legacy_confirm = false,
+                                                    bool* legacy_used = nullptr)
   {
+    using PingResult = typename RadioPort<RadioT>::PingResult;
+    const bool already_confirmed = (renew_confirmed != nullptr && *renew_confirmed);
+    const bool allow_legacy = allow_legacy_confirm && !already_confirmed;
     const uint16_t session = session_.Session();
     const uint8_t left = port_.Channel();
-    if (stray_ != kNoChannel)
+    const uint8_t stray = stray_;
+    const uint16_t stray_session = stray_session_;
+    const uint8_t stray_alt = stray_alt_;
+    const uint16_t stray_alt_session = stray_alt_session_;
+    stray_ = kNoChannel;
+    stray_alt_ = kNoChannel;
+    auto probe_stray = [&](uint8_t ch, uint16_t hint_session, bool& hit) -> PingResult
     {
-      const uint8_t stray = stray_;
-      const uint16_t stray_session = stray_session_;
-      stray_ = kNoChannel;
-      port_.TuneTo(stray);
-      if (port_.Ping(session, port_.kPingBudgetUs) && stray_session == session)
+      hit = false;
+      port_.TuneTo(ch);
+      const bool same = (hint_session == session);
+      const PingResult res =
+          port_.PingEx(session, port_.kPingBudgetUs, false, same && renew_only);
+      if (same && (res == PingResult::OK || res == PingResult::PEER_RESET))
       {
-        return true;
+        if (renew_only && renew_confirmed != nullptr)
+        {
+          *renew_confirmed = true;
+        }
+        hit = true;
+        return res;
+      }
+      if (same && renew_only && allow_legacy &&
+          port_.PingEx(session, port_.kPingBudgetUs, false, false) == PingResult::OK)
+      {
+        if (legacy_used != nullptr)
+        {
+          *legacy_used = true;
+        }
+        hit = true;
+        return PingResult::OK;
+      }
+      return PingResult::TIMEOUT;
+    };
+    if (stray != kNoChannel)
+    {
+      bool hit = false;
+      const PingResult res = probe_stray(stray, stray_session, hit);
+      if (hit)
+      {
+        return res;
+      }
+    }
+    if (stray_alt != kNoChannel && stray_alt != stray)
+    {
+      bool hit = false;
+      const PingResult res = probe_stray(stray_alt, stray_alt_session, hit);
+      if (hit)
+      {
+        return res;
       }
     }
     port_.TuneTo(kControlChannel);
-    if (port_.Ping(session, kRendezvousUs))
+    const PingResult res = port_.PingEx(session, kRendezvousUs, false, renew_only);
+    if (res == PingResult::OK || res == PingResult::PEER_RESET)
     {
-      return true;
+      if (renew_only && renew_confirmed != nullptr)
+      {
+        *renew_confirmed = true;
+      }
+      return res;
+    }
+    if (renew_only && allow_legacy &&
+        port_.PingEx(session, kRendezvousUs, false, false) == PingResult::OK)
+    {
+      if (legacy_used != nullptr)
+      {
+        *legacy_used = true;
+      }
+      return PingResult::OK;
     }
     if (left != kControlChannel)
     {
       NoteStray(left, session);
     }
-    return false;
+    return PingResult::TIMEOUT;
   }
+
+  bool FindPeer() { return FindPeerEx(false) == RadioPort<RadioT>::PingResult::OK; }
 
   RadioPort<RadioT>& port_;
   const Settings& settings_;
@@ -284,7 +475,10 @@ class ChannelPicker
   RetryWindow retries_;
   uint8_t stray_ = kNoChannel;  // 对方可能留着的信道 / channel the peer may be on
   uint16_t stray_session_ = 0;  // 记下时的会话号 / the session noted with it
-  bool reselect_ = false;       // 重发率过高，命令之后换信道 / too many resends
+  uint8_t stray_alt_ =
+      kNoChannel;  // 换信道切换目标线索 / target hint on lost CHANNEL ACK
+  uint16_t stray_alt_session_ = 0;
+  bool reselect_ = false;  // 重发率过高，命令之后换信道 / too many resends
 };
 
 }  // namespace XrDap::Radio

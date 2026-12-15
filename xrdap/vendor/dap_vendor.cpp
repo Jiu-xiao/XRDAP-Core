@@ -47,31 +47,48 @@ bool DapVendor::KeepSampling(void* ctx, uint32_t epoch)
 bool DapVendor::Connected()
 {
   CheckUsbReset();
-  return connected_link_.load() != static_cast<uint32_t>(Transport::NONE) &&
-         connected_epoch_ == epoch_.load();
+  const uint32_t state = link_state_.load(std::memory_order_acquire);
+  return StateLink(state) != Transport::NONE && state == connected_state_;
 }
 
-bool DapVendor::LinkAlive(uint32_t epoch)
+bool DapVendor::LinkAlive(uint32_t state)
 {
   CheckUsbReset();
-  return epoch == epoch_.load();
+  return state != 0U && StateLink(state) != Transport::NONE &&
+         link_state_.load(std::memory_order_acquire) == state;
 }
 
 void DapVendor::CheckUsbReset()
 {
-  if (usb_resets_ != nullptr &&
-      connected_link_.load() == static_cast<uint32_t>(Transport::USB) &&
-      usb_resets_->load() != usb_reset_base_)
+  if (usb_resets_ == nullptr)
   {
-    Drop();
+    return;
+  }
+  uint32_t cur = link_state_.load(std::memory_order_acquire);
+  while (StateLink(cur) == Transport::USB &&
+         usb_resets_->load(std::memory_order_acquire) != usb_reset_base_)
+  {
+    const uint32_t next = PackLinkState(NextEpoch(StateEpoch(cur)), Transport::NONE);
+    if (link_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
+    {
+      break;
+    }
   }
 }
 
 void DapVendor::Drop()
 {
-  sampler_.ClearStaged();
-  connected_link_.store(static_cast<uint32_t>(Transport::NONE));
-  epoch_.fetch_add(1U);
+  uint32_t cur = link_state_.load(std::memory_order_acquire);
+  while (true)
+  {
+    const uint32_t next = PackLinkState(NextEpoch(StateEpoch(cur)), Transport::NONE);
+    if (link_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
+    {
+      break;
+    }
+  }
 }
 
 DapVendor::Result DapVendor::OnCommand(const uint8_t* req, uint16_t len, uint8_t* resp,
@@ -92,6 +109,7 @@ DapVendor::Result DapVendor::OnCommand(const uint8_t* req, uint16_t len, uint8_t
       ConnectedLink() == current_link_ && current_link_ != Transport::NONE)
   {
     sampler_.Stop();
+    ClearStagedState();
     Drop();
   }
 
@@ -125,21 +143,29 @@ DapVendor::Result DapVendor::OnCommand(const uint8_t* req, uint16_t len, uint8_t
     const uint8_t port = (len >= 2U) ? req[1] : 0U;
     if (port == 0U || port == 1U)
     {
-      sampler_.ClearStaged();
-      connected_epoch_ = epoch_.load();
+      ClearStagedState();
       if (current_link_ == Transport::USB && usb_resets_ != nullptr)
       {
-        usb_reset_base_ = usb_resets_->load();
+        usb_reset_base_ = usb_resets_->load(std::memory_order_acquire);
       }
-      connected_link_.store(static_cast<uint32_t>(current_link_));
+      uint32_t cur = link_state_.load(std::memory_order_acquire);
+      uint32_t next = 0U;
+      do
+      {
+        next = PackLinkState(NextEpoch(StateEpoch(cur)), current_link_);
+      } while (!link_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                  std::memory_order_acquire));
+      connected_state_ = next;
     }
     else
     {
+      ClearStagedState();
       Drop();
     }
   }
   else if (cmd == Byte(DapCmd::DISCONNECT))
   {
+    ClearStagedState();
     Drop();
   }
   return Result::PASS;
@@ -345,17 +371,44 @@ bool DapVendor::CmdSubStart(const uint8_t* req, uint16_t len, uint8_t* resp,
   const uint8_t st = ParseSubStart(req, len, start);
   if (st != kStatusOk)
   {
-    sampler_.ClearStaged();
+    ClearStagedState();
     return Reply(resp, st, out);
   }
   if (!Connected())
   {
-    sampler_.ClearStaged();
+    ClearStagedState();
     return Reply(resp, kStatusNoTarget, out);
+  }
+  const uint32_t conn_state = connected_state_;
+  if (start.append)
+  {
+    if (staged_state_ != conn_state || !LinkAlive(staged_state_))
+    {
+      ClearStagedState();
+      return Reply(resp, kStatusState, out);
+    }
+  }
+  else
+  {
+    ClearStagedState();
   }
   if (start.more)
   {
-    return Reply(resp, sampler_.Stage(start.items, start.append), out);
+    const uint8_t stage_status = sampler_.Stage(start.items, start.append);
+    if (stage_status == kStatusOk)
+    {
+      if (!LinkAlive(conn_state))
+      {
+        ClearStagedState();
+        return Reply(resp, kStatusNoTarget, out);
+      }
+      staged_state_ = conn_state;
+    }
+    else
+    {
+      ClearStagedState();
+    }
+    return Reply(resp, stage_status, out);
   }
   // 采样随发起它的连接作废而停 / Sampling stops when the connection that started it
   // lapses.
@@ -365,15 +418,24 @@ bool DapVendor::CmdSubStart(const uint8_t* req, uint16_t len, uint8_t* resp,
     status = sampler_.Stage(start.items, true);
     if (status == kStatusOk)
     {
-      status = sampler_.StartStaged(start.period_us, start.stop_on_full, epoch_.load());
+      if (!LinkAlive(conn_state))
+      {
+        ClearStagedState();
+        return Reply(resp, kStatusNoTarget, out);
+      }
+      status = sampler_.StartStaged(start.period_us, start.stop_on_full, conn_state);
     }
+    staged_state_ = 0U;
   }
   else
   {
-    status =
-        sampler_.Start(start.items, start.period_us, start.stop_on_full, epoch_.load());
+    status = sampler_.Start(start.items, start.period_us, start.stop_on_full, conn_state);
   }
-  if (status == kStatusOk)
+  if (status != kStatusOk)
+  {
+    ClearStagedState();
+  }
+  else
   {
     compact_frames_ = start.compact;
   }
@@ -391,11 +453,11 @@ bool DapVendor::CmdSubCtrl(const uint8_t* req, uint16_t len, uint8_t* resp, uint
   {
     case SubCtrlOp::STOP:
       sampler_.Stop();
-      sampler_.ClearStaged();
+      ClearStagedState();
       return Reply(resp, kStatusOk, out);
     case SubCtrlOp::CLEAR:
       sampler_.ClearFrames();
-      sampler_.ClearStaged();
+      ClearStagedState();
       return Reply(resp, kStatusOk, out);
   }
   return Reply(resp, kStatusArg, out);

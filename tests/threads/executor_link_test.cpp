@@ -50,17 +50,41 @@ TEST(InfoIsNotAConnection)
 TEST(LosingAnotherLinkKeepsTheConnection)
 {
   Probe p;
-  (void)SendHere(p, Transport::TCP, kConnect);
-  p.exec.LinkLost(Transport::SERIAL);
-  p.exec.LinkLost(Transport::USB);
+  uint8_t reply[16] = {};
+  uint16_t out = 0U;
+  uint32_t tok = 0U;
+  p.exec.ExecuteHere(Transport::TCP, &kConnect, 1U, reply, sizeof(reply), out, &tok);
+  CHECK(tok != 0U);
+  p.exec.LinkLost(Transport::SERIAL, tok);
+  p.exec.LinkLost(Transport::USB, tok);
   CHECK_EQ(p.vendor.ConnectedLink(), Transport::TCP);
 }
 
 TEST(LosingTheConnectedLinkEndsTheConnection)
 {
   Probe p;
-  (void)SendHere(p, Transport::TCP, kConnect);
-  p.exec.LinkLost(Transport::TCP);
+  uint8_t reply[16] = {};
+  uint16_t out = 0U;
+  uint32_t tok = 0U;
+  p.exec.ExecuteHere(Transport::TCP, &kConnect, 1U, reply, sizeof(reply), out, &tok);
+  p.exec.LinkLost(Transport::TCP, tok);
+  CHECK_EQ(p.vendor.ConnectedLink(), Transport::NONE);
+}
+
+TEST(StaleSameTransportLinkLostDoesNotClearNewerConnection)
+{
+  Probe p;
+  uint8_t reply[16] = {};
+  uint16_t out = 0U;
+  uint32_t old_tok = 0U;
+  uint32_t new_tok = 0U;
+  p.exec.ExecuteHere(Transport::TCP, &kConnect, 1U, reply, sizeof(reply), out, &old_tok);
+  p.exec.ExecuteHere(Transport::TCP, &kDisconnect, 1U, reply, sizeof(reply), out);
+  p.exec.ExecuteHere(Transport::TCP, &kConnect, 1U, reply, sizeof(reply), out, &new_tok);
+  CHECK(old_tok != 0U && new_tok != 0U && old_tok != new_tok);
+  p.exec.LinkLost(Transport::TCP, old_tok);
+  CHECK_EQ(p.vendor.ConnectedLink(), Transport::TCP);
+  p.exec.LinkLost(Transport::TCP, new_tok);
   CHECK_EQ(p.vendor.ConnectedLink(), Transport::NONE);
 }
 
@@ -107,8 +131,11 @@ TEST(SessionResetIsRefusedWhileAnotherLinkIsConnected)
 TEST(SessionResetIsAllowedWithoutAConnection)
 {
   Probe p;
-  (void)SendHere(p, Transport::RADIO, kConnect);
-  p.exec.LinkLost(Transport::RADIO);
+  uint8_t reply[16] = {};
+  uint16_t out = 0U;
+  uint32_t tok = 0U;
+  p.exec.ExecuteHere(Transport::RADIO, &kConnect, 1U, reply, sizeof(reply), out, &tok);
+  p.exec.LinkLost(Transport::RADIO, tok);
   CHECK(p.dap.SessionResetAllowed());
 }
 

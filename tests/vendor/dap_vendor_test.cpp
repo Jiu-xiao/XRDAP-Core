@@ -7,7 +7,10 @@
 // DAP_Connect from a host that came back.
 #include "xrdap/vendor/dap_vendor.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <thread>
 #include <vector>
 
 #include "fixture.hpp"
@@ -343,4 +346,205 @@ TEST(SamplingStartsAgainAfterTheHostCameBack)
   CHECK_EQ(h.Send({0x02U, 0x01U}), Result::PASS);
   h.StartOneWord();
   CHECK(h.vendor.Sampling());
+}
+
+TEST(OnLinkLostClearsStagedSubStartEpochSafely)
+{
+  // 1. OnLinkLost() after MORE chunk causes subsequent APPEND to fail with
+  // kStatusNoTarget
+  {
+    Host h;
+    CHECK_EQ(h.Send(XrDapTest::SubStart(kPeriodUs, 0x04U /* MORE */, {WordAt(kAddr)})),
+             Result::HANDLED);
+    CHECK_EQ(h.reply[1], 0x00U);
+    const uint32_t tok = h.vendor.LinkToken(Transport::USB);
+    CHECK(tok != 0U);
+    h.vendor.OnLinkLost(Transport::USB, tok);
+    CHECK_EQ(
+        h.Send(XrDapTest::SubStart(kPeriodUs, 0x08U /* APPEND */, {WordAt(kAddr + 4U)})),
+        Result::HANDLED);
+    CHECK_EQ(h.reply[1], 0x04U);
+    CHECK(!h.vendor.Sampling());
+  }
+
+  // 2. Reconnect after OnLinkLost() starts a new session epoch so stale staged items
+  // cannot
+  //    be appended by APPEND without restarting MORE=1.
+  {
+    Host h;
+    CHECK_EQ(h.Send(XrDapTest::SubStart(kPeriodUs, 0x04U /* MORE */, {WordAt(kAddr)})),
+             Result::HANDLED);
+    CHECK_EQ(h.reply[1], 0x00U);
+    const uint32_t tok = h.vendor.LinkToken(Transport::USB);
+    h.vendor.OnLinkLost(Transport::USB, tok);
+    CHECK_EQ(h.Send({0x02U, 0x01U}), Result::PASS);  // new DAP_Connect -> new epoch
+    CHECK_EQ(
+        h.Send(XrDapTest::SubStart(kPeriodUs, 0x08U /* APPEND */, {WordAt(kAddr + 4U)})),
+        Result::HANDLED);
+    CHECK_EQ(h.reply[1], 0x02U);
+    CHECK(!h.vendor.Sampling());
+
+    // Fresh two-chunk MORE + APPEND succeeds cleanly in the new epoch
+    CHECK_EQ(h.Send(XrDapTest::SubStart(kPeriodUs, 0x04U /* MORE */, {WordAt(kAddr)})),
+             Result::HANDLED);
+    CHECK_EQ(h.reply[1], 0x00U);
+    h.Start(0x08U /* APPEND */, {WordAt(kAddr + 4U)});
+    CHECK(h.vendor.Sampling());
+  }
+}
+
+TEST(StaleOnLinkLostDoesNotDropNewerConnectionAcrossTasks)
+{
+  Host h;
+  h.vendor.SetCurrentLink(Transport::SERIAL);
+  CHECK_EQ(h.Send({0x02U, 0x01U}), Result::PASS);
+  const uint32_t stale_serial_tok = h.vendor.LinkToken(Transport::SERIAL);
+  CHECK(stale_serial_tok != 0U);
+  CHECK_EQ(h.vendor.ConnectedLink(), Transport::SERIAL);
+
+  // Switch cleanly to USB AND reconnect on the SAME SERIAL transport; a delayed
+  // OnLinkLost(SERIAL, stale_serial_tok) must never clear either newer session.
+  std::atomic<bool> stop{false};
+  std::thread stale_serial(
+      [&]
+      {
+        while (!stop.load(std::memory_order_acquire))
+        {
+          h.vendor.OnLinkLost(Transport::SERIAL, stale_serial_tok);
+        }
+      });
+
+  for (int i = 0; i < 64; ++i)
+  {
+    const Transport link = (i % 2 == 0) ? Transport::USB : Transport::SERIAL;
+    h.vendor.SetCurrentLink(link);
+    CHECK_EQ(h.Send({0x02U, 0x01U}), Result::PASS);
+    CHECK(h.vendor.LinkToken(link) != stale_serial_tok);
+    CHECK_EQ(h.vendor.ConnectedLink(), link);
+    h.StartOneWord();
+    CHECK(h.vendor.Sampling());
+    h.Tick();
+    CHECK(h.vendor.Sampling());
+    h.Stop();
+    CHECK(!h.vendor.Sampling());
+  }
+
+  stop.store(true, std::memory_order_release);
+  stale_serial.join();
+  CHECK_EQ(h.vendor.ConnectedLink(), Transport::SERIAL);
+}
+
+TEST(SubStartMoreDropReturnsNoTargetAndSamplingNeverStartsOnCommitDrop)
+{
+  class HookedSwd final : public LibXR::Debug::Swd
+  {
+   public:
+    ModelSwd inner;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&)> on_transfer;
+
+    LibXR::ErrorCode SetClockHz(uint32_t hz) override { return inner.SetClockHz(hz); }
+    void Close() override { inner.Close(); }
+    LibXR::ErrorCode EnterSwd() override { return inner.EnterSwd(); }
+    LibXR::ErrorCode LineReset() override { return inner.LineReset(); }
+    void IdleClocks(uint32_t clocks) override { inner.IdleClocks(clocks); }
+    LibXR::ErrorCode SeqWriteBits(uint32_t bits, const uint8_t* data) override
+    {
+      return inner.SeqWriteBits(bits, data);
+    }
+    LibXR::ErrorCode SeqReadBits(uint32_t bits, uint8_t* data) override
+    {
+      return inner.SeqReadBits(bits, data);
+    }
+    LibXR::ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                              LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      const auto ec = inner.Transfer(req, resp);
+      if (on_transfer)
+      {
+        on_transfer(req);
+      }
+      return ec;
+    }
+  };
+
+  // 1. Single-packet SUB_START drops during CSW read -> returns kStatusNoTarget, does not
+  //    activate sampling, preserves existing frames, and Sample() does zero reads.
+  {
+    HookedSwd swd;
+    XrDap::DapVendor vendor(swd);
+    NullTimer timer;
+    uint8_t reply[256] = {};
+    uint16_t len = 0U;
+    vendor.SetCurrentLink(Transport::USB);
+    CHECK_EQ(vendor.OnCommand(std::vector<uint8_t>{0x02U, 0x01U}.data(), 2U, reply,
+                              sizeof(reply), len),
+             Result::PASS);
+
+    const auto sub = XrDapTest::SubStart(kPeriodUs, 0U, {WordAt(kAddr)});
+    const uint32_t tok = vendor.LinkToken(Transport::USB);
+    swd.on_transfer = [&](const LibXR::Debug::SwdProtocol::Request& req)
+    {
+      if (req.port == LibXR::Debug::SwdProtocol::Port::AP && req.rnw && req.addr2b == 0U)
+      {
+        vendor.OnLinkLost(Transport::USB, tok);
+      }
+    };
+    CHECK_EQ(vendor.OnCommand(sub.data(), static_cast<uint16_t>(sub.size()), reply,
+                              sizeof(reply), len),
+             Result::HANDLED);
+    CHECK_EQ(reply[1], 0x04U /* kStatusNoTarget */);
+    CHECK(!vendor.Sampling());
+
+    const unsigned reads_before = swd.inner.memory_reads.load();
+    vendor.OnTickIsr(1U);
+    CHECK(!vendor.Sample(timer));
+    CHECK_EQ(swd.inner.memory_reads.load(), reads_before);
+  }
+
+  // 2. APPEND final chunk drops during CSW read -> returns kStatusNoTarget cleanly.
+  {
+    HookedSwd swd;
+    XrDap::DapVendor vendor(swd);
+    uint8_t reply[256] = {};
+    uint16_t len = 0U;
+    vendor.SetCurrentLink(Transport::USB);
+    CHECK_EQ(vendor.OnCommand(std::vector<uint8_t>{0x02U, 0x01U}.data(), 2U, reply,
+                              sizeof(reply), len),
+             Result::PASS);
+
+    const auto chunk1 = XrDapTest::SubStart(kPeriodUs, 0x04U /* MORE */, {WordAt(kAddr)});
+    CHECK_EQ(vendor.OnCommand(chunk1.data(), static_cast<uint16_t>(chunk1.size()), reply,
+                              sizeof(reply), len),
+             Result::HANDLED);
+    CHECK_EQ(reply[1], 0x00U);
+
+    const auto chunk2 =
+        XrDapTest::SubStart(kPeriodUs, 0x08U /* APPEND */, {WordAt(kAddr + 4U)});
+    const uint32_t tok = vendor.LinkToken(Transport::USB);
+    swd.on_transfer = [&](const LibXR::Debug::SwdProtocol::Request& req)
+    {
+      if (req.port == LibXR::Debug::SwdProtocol::Port::AP && req.rnw && req.addr2b == 0U)
+      {
+        vendor.OnLinkLost(Transport::USB, tok);
+      }
+    };
+    CHECK_EQ(vendor.OnCommand(chunk2.data(), static_cast<uint16_t>(chunk2.size()), reply,
+                              sizeof(reply), len),
+             Result::HANDLED);
+    CHECK_EQ(reply[1], 0x04U /* kStatusNoTarget */);
+    CHECK(!vendor.Sampling());
+  }
+
+  // 3. MORE chunk sent after USB reset returns kStatusNoTarget cleanly.
+  {
+    Host h;
+    const auto chunk1 = XrDapTest::SubStart(kPeriodUs, 0x04U /* MORE */, {WordAt(kAddr)});
+    std::atomic<uint32_t> usb_resets{0U};
+    h.vendor.SetUsbResetSource(&usb_resets);
+    CHECK_EQ(h.Send({0x02U, 0x01U}), Result::PASS);
+    CHECK(h.vendor.Connected());
+    usb_resets.store(1U, std::memory_order_release);
+    CHECK_EQ(h.Send(chunk1), Result::HANDLED);
+    CHECK_EQ(h.reply[1], 0x04U /* kStatusNoTarget */);
+  }
 }

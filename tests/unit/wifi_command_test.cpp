@@ -41,13 +41,15 @@ bool Length(const Bytes& wire, uint16_t& len)
 
 TEST(FeatureBitsMatchTheDocument)
 {
-  // 文档 3.4：bit4 Wi-Fi 配置，bit5 控制口，bit6 紧凑帧；没有 Wi-Fi 和控制口的探针报告
-  // 0x4F / Doc 3.4: bit 4 Wi-Fi configuration, bit 5 control port, bit 6 compact frames;
-  // a probe with neither Wi-Fi nor a control port reports 0x4F.
+  // 文档 3.4：bit4 Wi-Fi 配置，bit5 控制口，bit6 紧凑帧，bit7 分包 SUB_START；没有 Wi-Fi
+  // 和控制口的探针报告 0xCF / Doc 3.4: bit 4 Wi-Fi configuration, bit 5 control port,
+  // bit 6 compact frames, bit 7 multi-packet SUB_START; a probe with neither Wi-Fi nor a
+  // control port reports 0xCF.
   CHECK_EQ(kFeatureWifi, 0x10U);
   CHECK_EQ(kFeatureControl, 0x20U);
   CHECK_EQ(kFeatureCompactFrames, 0x40U);
-  CHECK_EQ(kFeatures, 0x4FU);
+  CHECK_EQ(kFeatureMultiSubStart, 0x80U);
+  CHECK_EQ(kFeatures, 0xCFU);
 }
 
 TEST(WifiRequestLengthMatchesDocument)

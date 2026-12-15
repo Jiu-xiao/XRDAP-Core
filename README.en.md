@@ -90,20 +90,22 @@ static XrDap::Executor<Dap> exec(dap, vendor, activity);  // installs the comman
 vendor.SetUsbResetSource(&usb.BusResets());  // a changed reset count ends a connection on USB
 ```
 
-`usb` is a libxr USB class of the platform wrapped in `ResetCountingUsb`, which counts the bus resets libxr reports to every class. The tasks of the other links (serial, TCP, radio) only post a request and wait for the reply, and each link tells the executor when it is lost:
+`usb` is a libxr USB class of the platform wrapped in `ResetCountingUsb`, which counts the `UnbindEndpoints()` callbacks libxr delivers to every class on bus reset, disconnect, or deconfiguration. The tasks of the other links (serial, TCP, radio) only post a request and wait for the reply, and each link tells the executor when it is lost:
 
 ```cpp
 // TCP server: each request (in the link's own task, not the execution context)
-exec.Execute(XrDap::Transport::TCP, req, len, resp, sizeof(resp), out);
+uint32_t tcp_token = 0U;
+exec.Execute(XrDap::Transport::TCP, req, len, resp, sizeof(resp), out, &tcp_token);
 // client disconnected
-exec.LinkLost(XrDap::Transport::TCP);
+exec.LinkLost(XrDap::Transport::TCP, tcp_token);
 
 // Radio remote: run the command the peer sent; the link is lost when the session id changes or is 0
-exec.Execute(XrDap::Transport::RADIO, req, len, resp, sizeof(resp), out);
-exec.LinkLost(XrDap::Transport::RADIO);
+uint32_t radio_token = 0U;
+exec.ExecuteHere(XrDap::Transport::RADIO, req, len, resp, sizeof(resp), out, &radio_token);
+exec.LinkLost(XrDap::Transport::RADIO, radio_token);
 ```
 
-Each link has one request in flight at a time. The serial link (`SerialLink`) notes the time of the last request itself and calls `LinkLost(SERIAL)` when none came within `kLeaseMs` (5 s). `LinkLost` does nothing when the connection is not on that link.
+Each link has one request in flight at a time. The serial link (`SerialLink`) notes the time of the last request itself and calls `LinkLost(Transport::SERIAL, token)` when none came within `kLeaseMs` (5 s); every `LinkLost` call drops the connection only when its full session token still matches the active connection (so a stale disconnect never clears a newer session on the same link).
 
 ### Single-loop probe
 

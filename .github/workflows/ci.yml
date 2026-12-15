@@ -18,11 +18,11 @@ jobs:
   host-tests:
     runs-on: ubuntu-latest
     env:
-      # 需要的 libxr：SetCommandHook 带厂商命令长度钩子、WaitForWork、SetSessionResetGate、
-      # WakeStep 和 VendorPort（release/0.6-candidate）/ The libxr required: SetCommandHook
-      # with the vendor length hook, WaitForWork, SetSessionResetGate, WakeStep and
-      # VendorPort (release/0.6-candidate).
-      LIBXR_COMMIT: 8d710143f8c9d283e4abc79367c576eaaa156787
+      # 需要的 libxr：dev 分支含 OnControlData 值传递、UnbindEndpoints 计数、JTAG/串口与
+      # VendorPort/WakeStep/SetCommandHook 支持 / The libxr required: dev with
+      # by-value OnControlData, UnbindEndpoints, JTAG/UART and
+      # VendorPort/WakeStep/SetCommandHook.
+      LIBXR_COMMIT: 728acf4e6c39d16517ea93b30ab608d829d9303a
     steps:
       - uses: actions/checkout@v4
       - name: libxr

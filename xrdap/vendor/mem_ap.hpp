@@ -135,8 +135,13 @@ class MemAp
     uint16_t done = 0;
   };
 
-  /// @brief 读一串同 AP 同宽度的静态对齐项，用 posted DRW 流水线分摊 RDBUFF。
-  /// @return confirmed 为成功写入 out 的前几项；[confirmed, done) 为已发出或已失败、不能重读的项。
+  /// @brief 读一串同 AP 同宽度的静态对齐项，整批仅校验一次 CSW/SELECT 并按 ADIv5 逐项完成
+  /// TAR→DRW→RDBUFF。
+  /// @return confirmed 为成功写入 out 的前几项；[confirmed, done)
+  /// 为已发出或已失败、不能重读的项。
+  /// @note Read a batch of aligned static items on one AP using strict ADIv5
+  /// TAR->DRW->RDBUFF per item
+  ///       (no cross-TAR posted read) while keeping one CSW/SELECT setup for the batch.
   DiscreteResult ReadDiscrete(ApState& ap, uint8_t size, const SubItem* items,
                               const uint16_t* order, uint16_t count, uint8_t* out);
 

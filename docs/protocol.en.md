@@ -185,7 +185,7 @@ The response is always 22 bytes:
 | 0 | 1 | 0x80 |
 | 1 | 1 | Overall status |
 | 2 | 1 | Protocol version, currently 2 |
-| 3 | 4 | Feature bits: bit0 READ, bit1 WRITE, bit2 sampling, bit3 8-byte access, bit4 Wi-Fi configuration (0x86), bit5 control port (3.7.1), bit6 compact frames (3.5); 0x7F on XRDAP-ESP, 0x6F on XRDAP-CH32, 0x4F on XRDAP-F103C8 (older firmware without compact frames: 0x3F or 0x1F, 0x2F, 0x0F) |
+| 3 | 4 | Feature bits: bit0 READ, bit1 WRITE, bit2 sampling, bit3 8-byte access, bit4 Wi-Fi configuration (0x86), bit5 control port (3.7.1), bit6 compact frames (3.5), bit7 multi-packet SUB_START (3.4); 0xFF on XRDAP-ESP (0xEF without Wi-Fi configuration), 0xEF on XRDAP-CH32, 0xCF on XRDAP-F103C8 (older firmware without multi-packet SUB_START: 0x7F, 0x6F, 0x4F; without compact frames: 0x3F or 0x1F, 0x2F, 0x0F) |
 | 7 | 2 | Maximum items per request or sampling run: 32 |
 | 9 | 1 | Maximum dereference depth: 8 |
 | 10 | 4 | Ring buffer size in bytes: 16384 on XRDAP-ESP (4096 on the ESP32-S2), 4096 on XRDAP-F103C8 and XRDAP-CH32 (2048 on the CH32V305 and CH32V208 boards) |
@@ -207,20 +207,21 @@ Items are executed in order; what has been written is not rolled back, and a fai
 
 #### 0x83 SUB_START
 
-One command carries the whole configuration, and sampling starts once it passes the checks. The probe keeps no "configured but not started" state.
+Supports either a single-packet configuration (`MORE=0`, `APPEND=0`) or, when INFO feature bit7 (multi-packet `SUB_START`) is set, staging items across multiple packets: packets with `MORE` set only stage items, and the final packet with `MORE=0` validates and starts sampling.
 
 Request: `83 period_us(4) flags(1) count(2) (item div(2) phase(2))…`
 
-- period_us: tick period, greater than 0.
-- flags: bit0 = 0 overwrites the oldest frame when the buffer is full, bit0 = 1 drops the new frame; bit1 = 1 makes SUB_READ use compact frames (section 3.5; only when the probe's INFO feature bit6 is set, a probe without it answers 0x01); the other bits must be 0.
-- count: 1 to 32.
+- period_us: tick period, greater than 0; for multi-packet configurations, the final `MORE=0` packet selects the effective period and `bit0`/`bit1` flags.
+- flags: bit0 = 0 overwrites the oldest frame when the buffer is full, bit0 = 1 drops the new frame; bit1 = 1 makes SUB_READ use compact frames (section 3.5; only when INFO feature bit6 is set, otherwise answers 0x01); bit2 (`MORE`) = 1 stages the items and waits for further packets, replying `0x00`; bit3 (`APPEND`) = 1 appends to previously staged items (`0x02` if nothing is staged), bit3 = 0 clears any prior staged items first; bits 4..7 must be 0.
+- count: items in this packet, up to the maximum reported by INFO (default 32; the combined staged total must also stay within that limit).
 
 Response: `83 status`
 
-- SUB_START while sampling returns 0x02 and does not affect the running sampling.
-- Invalid arguments return 0x01; more than 32 items, more than 8 APs, or a frame with every item due that with its 2-byte length head is larger than the buffer return 0x03.
+- SUB_START while sampling returns 0x02 and does not affect the running sampling. `APPEND=1` with no staged items also returns 0x02.
+- Invalid arguments return 0x01; total items above the INFO maximum, more than 8 APs, or a worst scheduled tick frame that with its ring header exceeds the ring buffer or a single `SUB_READ` reply limit returns 0x03.
 - No `DAP_Connect` in this session, or a failed CSW read of an AP, returns 0x04.
-- On success the buffer and both counters are cleared, the tick index starts at 0, and tick 0 is sampled at once.
+- Any failing `SUB_START` (other than `0x02` while already sampling) or `SUB_CTRL` (stop/clear) clears staged items.
+- When the final `MORE=0` request succeeds, the buffer and both counters are cleared, the tick index starts at 0, and tick 0 is sampled at once.
 
 The probe does not estimate the frame time and does not refuse a period as too short. Whether sampling keeps up is judged at run time only: skipped ticks, dropped frames and the bytes left in the buffer, all in the head of every SUB_READ response (section 3.5).
 
@@ -375,13 +376,20 @@ Response: `86 status`. With status 0x00 the credentials have been cleared, and a
 
 ### 3.7.1 Control port
 
-Settings requests (the Wi-Fi operations above and the radio operations of section 8.3) bypass DAP and use the probe's control port; the Wi-Fi operations can also use `0x86`. A request is `op(1) + payload` and the answer `op(1) + status(1) + payload`; for a Wi-Fi operation `op` and the payload are those of `0x86`, but the request has no `86` byte and the first byte of the answer is the `op`. The probe's execution context handles a control request one after the other with DAP commands; there is no connection, and the DAP connection and sampling are not affected. An operation the probe does not have answers status `0xF2` (the control port's own "unsupported"); `0xF0` to `0xFF` belong to the control port and a probe's own operations use the low status codes. An empty request is not an operation: on USB the SEND is STALLed, on TCP the header is invalid and the connection is closed (section 2), and on serial the answer is `00 F1` (status `0xF1`: malformed request).
+Settings requests (the Wi-Fi operations `0x00..0x0F` above, the radio operations `0x10..0x3F` of section 8.3, and generic diagnostics/UART operations `0x40..0x4F`) bypass DAP and use the probe's control port; the Wi-Fi operations can also use `0x86`. A request is `op(1) + payload` and the answer `op(1) + status(1) + payload`; for a Wi-Fi operation `op` and the payload are those of `0x86`, but the request has no `86` byte and the first byte of the answer is the `op`. The probe's execution context handles a control request one after the other with DAP commands; there is no connection, and the DAP connection and sampling are not affected. An operation the probe does not have answers status `0xF2` (the control port's own "unsupported"); `0xF0` to `0xFF` belong to the control port and a probe's own operations use the low status codes. An empty request is not an operation: on USB a `wLength == 0` SEND is routed through the execution context to answer `00 F1` (status `0xF1`: malformed request), on TCP the header is invalid and the connection is closed (section 2), and on serial the answer is `00 F1`.
 
 | Link | How to send |
 |---|---|
-| USB | A vendor control transfer to the DAP interface: `bmRequestType 0x41 bRequest 0x01` sends the request (OUT data stage); `0xC1 / 0x02` takes the answer (IN; 0 bytes while it is not ready, retry later). One request at a time; sending another before the answer was taken is STALLed; a request cannot exceed the device's EP0 OUT buffer (64 bytes on the CH32; a longer SEND is STALLed), and the host must then use another way (a Wi-Fi save request that is longer falls back to `0x86`) |
+| USB | A vendor control transfer to the DAP interface: `bmRequestType 0x41 bRequest 0x01` sends the request (OUT data stage); `0xC1 / 0x02` takes the answer (IN; 0 bytes while it is not ready, retry later). One request at a time; sending another before the answer was taken is STALLed; a request cannot exceed the device's declared EP0 OUT receive capacity (96 bytes by default; a longer SEND is STALLed), and the host must then use another way (a Wi-Fi save request that is longer falls back to `0x86`) |
 | Serial | The same frame with the topics `ctrl_req` (`0x3D2538F2`) and `ctrl_resp` (`0x31BDA5B6`) and the same payload layout (2-byte length + content); it does not renew the serial lease |
 | TCP | The same connection, frame type 3 for a control request and 4 for the answer, otherwise as section 2 |
+
+Generic control port operations (`0x40..0x4F`, defined in `xrdap/control/control.hpp`):
+
+| op | Request payload | Answer payload (after `op status`) |
+|---|---|---|
+| `0x40` (`kOpDiag`) | None | `version(1)=1`, `flags(1)`, 11 little-endian u32s (46-byte payload, 48 bytes total with `op status`): `free_heap`, `min_free_heap`, `uptime_ms`, `radio_tx`, `radio_rx`, `radio_err`, `uart_tx_bytes`, `uart_rx_bytes`, `uart_tx_drop`, `uart_rx_drop`, `uart_retries` |
+| `0x41` (`kOpUartConfig`) | None (query), or `data_bits(1) parity(1) stop_bits(1) baud(4 LE) line_state(1)` (set: 8-byte payload, 9 bytes total with `op`) | `data_bits(1) parity(1) stop_bits(1) baud(4 LE) line_state(1) flags(1)` (9-byte payload on success, 11 bytes total with `op status`) |
 
 The firmware keeps `0x86`, and a new host prefers the control port on links that have one.
 
@@ -614,19 +622,31 @@ The radio has a high and a low rate, and each board defines their modulation and
 
 | Byte | Content |
 |---|---|
-| 0 | Kind: 1 COMMAND, 2 ANSWER, 3 PING, 4 PONG, 5 HELLO, 6 CONTROL, 7 CHANNEL, 8 CHANNEL_ACK |
+| 0 | Kind: 1 COMMAND, 2 ANSWER, 3 PING, 4 PONG, 5 HELLO, 6 CONTROL, 7 CHANNEL, 8 CHANNEL_ACK, 9 UART_DATA, 10 UART_ACK, 11 UART_CONFIG, 12 UART_CONFIG_ACK |
 | 1 | Sequence; ANSWER and PONG carry the one of their request |
 | 2 | Fragment index |
 | 3 | Fragment count |
 | 4..5 | Message size, little endian |
 
-A message (a DAP command, a control request or an answer) holds at most 1024 bytes and is split into fragments of fragment = largest packet - 6 bytes: a message of `total` bytes travels as max(1, ⌈total / fragment⌉) fragments, and fragment i carries up to `fragment` bytes from byte i × fragment. A receiver accepts a message only when every fragment of one (sequence, count, size) arrived with exactly its length. PING and PONG are one fragment whose payload is a 2-byte little-endian session id. CHANNEL and CHANNEL_ACK are one fragment whose payload is a 2-byte little-endian session id and a 1-byte channel index (section 8.4); a CHANNEL_ACK carries the sequence of its CHANNEL.
+A message (a DAP command, a control request or an answer) holds at most 1024 bytes and is split into fragments of fragment = largest packet - 6 bytes: a message of `total` bytes travels as max(1, ⌈total / fragment⌉) fragments, and fragment i carries up to `fragment` bytes from byte i × fragment. A receiver accepts a message only when every fragment of one (sequence, count, size) arrived with exactly its length. PING and PONG are one fragment whose payload is a 2-byte little-endian session id; host PINGs may append an optional 3rd byte `flags` (`0x01 = RENEW_ONLY`, reserved bits 0), instructing the remote to renew only if it already holds that active session id and otherwise keep its lease unchanged while echoing its held session id (e.g. 0) in PONG so the host detects peer reboots or expiry and resets both UART channels together before reopening a session. CHANNEL and CHANNEL_ACK are one fragment whose payload is a 2-byte little-endian session id and a 1-byte channel index (section 8.4); a CHANNEL_ACK carries the sequence of its CHANNEL.
 
 HELLO is used for pairing only: `05`, the own 12-byte chip UID, and the peer's UID heard so far (zeros while none).
 
+Wireless UART subchannel (`Kind 9..12`, all single unfragmented packets with `index = 0, count = 1`):
+- `9 UART_DATA`: payload `[seq:u16][ack:u16][rx_credit:u16][flags:u8][rsv:u8][bytes...]` (chunk capped at `min(512, MaxPayload() - 14)`); outer header `seq` carries `seq & 0xFF`.
+- `10 UART_ACK`: payload `[ack:u16][rx_credit:u16][flags:u8][rsv:u8]` (6 bytes); outer header `seq` carries `ack & 0xFF`.
+- `11 UART_CONFIG`: payload `[cfg_seq:u8][data_bits:u8][parity:u8][stop_bits:u8][baud:u32][line_state:u8]` (9 bytes); outer header `seq` carries `cfg_seq`, and `line_state` permits only bit0 (DTR) and bit1 (RTS).
+- `12 UART_CONFIG_ACK`: payload `[cfg_seq:u8][status:u8][applied_baud:u32]` (6 bytes); outer header `seq` carries `cfg_seq`.
+
+Wireless UART subchannel rules:
+- `flags` in `UART_DATA` / `UART_ACK`: bit0 (`0x01`, `ACK_VALID`) marks `ack` as valid cumulative acknowledge sequence, bit1 (`0x02`, `RESET`) requests stream resynchronization, and bit2 (`0x04`, `ACK_REQ`) requests a prompt ACK bypassing the 1 ms throttle; bits 3..7 and `rsv` must be 0 (packets with non-zero reserved bits or bytes are rejected).
+- `seq` and `ack` use wrap-safe 16-bit arithmetic reset to 0 per confirmed wireless session. Transmission is stop-and-wait with one packet in flight, so the sender clears its in-flight packet only on an exact `ack == inflight_seq + 1` (mod 65536); the receiver writes bytes and advances `rx_expected_seq` only when `diff(packet.seq, rx_expected_seq) == 0` (or `diff > 0` with `RESET`); duplicates (`diff < 0`) ACK without writing, and out-of-order future packets drop payload and ACK `rx_expected_seq`. Senders retry unacked data every 15 ms (staggered `+3.5 ms` on the remote side) up to 20 times before gently dropping it; standalone `UART_ACK` packets are throttled to 1 ms unless `ACK_REQ` is received or local credit crosses recovery watermarks.
+- `rx_credit` advertises free RX buffer space (bytes) on the sender's local UART port; peers never send chunks exceeding the advertised credit, send 50 ms `ACK_REQ` probes while credit is 0, and drop staged bytes after a 200 ms zero-credit stall.
+- `UART_CONFIG` uses single-in-flight 15 ms retries (up to 20 attempts) until a matching `UART_CONFIG_ACK` arrives; the receiver deduplicates by `(cfg_seq, config)` so retransmits return the cached `status` and `applied_baud`, while changed configs or fresh wrapped sequences apply the settings and emit `UART_CONFIG_ACK`.
+
 ### 8.2 Sessions
 
-A session is named by a 16-bit non-zero id the host picks. Before the first command of a session the host sends a PING with the new id, which the remote answers with a PONG; after 1 s without a command it sends a heartbeat PING; on `DAP_Disconnect`, or after 5 s without a command from the PC, it ends the session with a PING carrying id 0. The remote ends the session on id 0 or a new id, or after 3 s without a packet from the host (the time it executes a command does not count: the end of the execution starts the 3 s again); it drops the cached answer, and a connection on the radio lapses together with its sampling. COMMAND and CONTROL outside a session are neither executed nor answered.
+A session is named by a 16-bit non-zero id the host picks. Before the first command of a session (or initial wireless UART activation) the host sends a 2-byte PING without `RENEW_ONLY`, which the remote answers with a PONG; after 1 s without a command it probes with `RENEW_ONLY`: once confirmed by PONG or Kind 9..12 UART traffic, `RENEW_ONLY` remains locked for the session, whereas against legacy 2-byte-only DAP firmware (when no `RENEW_ONLY` PONG or UART packet was observed yet) a timeout falls back once to the legacy 2-byte PING (full wireless UART forwarding requires both probes to run firmware supporting Kind 9..12 and `RENEW_ONLY` PING). On `DAP_Disconnect`, or after 5 s without a command from the PC while wireless UART is inactive, it ends the session with a PING carrying id 0. While the wireless UART subchannel is active, the host can establish and sustain a wireless session independently without `DAP_Connect`, refreshing the 5 s idle timer (without deferring the 1 s heartbeat) and keeping the session alive across `DAP_Disconnect` until UART becomes inactive, falling back to local UART whenever the peer is offline. The remote ends the session on id 0 or a new id (without `RENEW_ONLY`), or after 3 s without a packet from the host (the time it executes a command does not count: the end of the execution starts the 3 s again); it drops the cached answer, resets its UART state, and a connection on the radio lapses together with its sampling. When a host `RENEW_ONLY` PING receives a PONG echoing `0` or another id, the host rotates to a fresh non-zero session id, resets its own UART state, and re-handshakes with an unconditional PING so both UART sides reset together before traffic resumes. COMMAND and CONTROL outside a session are neither executed nor answered.
 
 After sending a command the host waits for the answer: first 3 ms plus the command's expected execution time, then twice as long with every resend, up to 200 ms each and 1 s plus the execution time in total; each answer fragment that arrives adds 3 ms. The expected execution time is the command's own wait (`DAP_Delay`, and the wait of `DAP_SWJ_Pins` counted up to 3 s) plus twice the time of its SWD transactions at the forwarded `DAP_SWJ_Clock` (500 kHz before there is one); `DAP_ResetTarget`, `DAP_QueueCommands` and `DAP_ExecuteCommands` add 0.5 s, and the total is 3 s at most. A control request counts as 250 ms, as the peer may be writing flash. The remote keeps its last answer and answers a command with the same sequence from it instead of executing it again. The host cannot hear an answer while it transmits, so the remote executes and answers only when the burst of fragments is over (the last fragment arrived, or no next fragment for 3 ms); for a resend of a completed command one fragment is enough for the cached answer.
 

@@ -8,7 +8,7 @@
 # needs no hardware; its oracles come from docs/protocol.md, the CMSIS-DAP specification and
 # the user's decisions. xrdap_core_threads also compiles every Core source against libxr's
 # Linux system layer.
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.19)
 project(xrdap_core_tests CXX)
 
 set(CMAKE_CXX_STANDARD 20)

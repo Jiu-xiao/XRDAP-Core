@@ -183,9 +183,10 @@ TEST(CountWrapsAround)
   }
   else
   {
-    // 周期 50 us、一帧 95 us 时下一个要采的节拍在 3 拍后，已过回绕点；回绕前后的计数都还没
-    // 到它 / With a 50 us period and a 95 us frame the next tick to sample is 3 ticks on,
-    // past the wrap; the counts on either side of the wrap have not reached it.
+    // 周期 50 us、一帧 95 us 时下一个要采的节拍在 3
+    // 拍后，已过回绕点；回绕前后的计数都还没 到它 / With a 50 us period and a 95 us frame
+    // the next tick to sample is 3 ticks on, past the wrap; the counts on either side of
+    // the wrap have not reached it.
     a.OnDone(0xFFFFFFFEU, 95, 50);
     CHECK_EQ(a.Next(), 1U);
     CHECK(!a.OnWake(0xFFFFFFFFU).sample);
@@ -214,9 +215,9 @@ TEST(MinimumGapForShortPeriods)
   }
   else
   {
-    // 周期 50 us、占用不到 60 us 时间隙是最小值 15 us：35 + 15 正好一个周期，36 + 15 超过 /
-    // With a 50 us period and under 60 us busy the gap is the minimum of 15 us: 35 + 15 is
-    // exactly one period, 36 + 15 is above it.
+    // 周期 50 us、占用不到 60 us 时间隙是最小值 15 us：35 + 15 正好一个周期，36 + 15 超过
+    // / With a 50 us period and under 60 us busy the gap is the minimum of 15 us: 35 + 15
+    // is exactly one period, 36 + 15 is above it.
     CHECK_EQ(a.Next(), 2U);
   }
 }

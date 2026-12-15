@@ -330,7 +330,7 @@ class FakeExec
   // 远端执行：应答 = 命令号 + 命令倒序 / Remote execution: answer = command id + the
   // command reversed.
   void ExecuteHere(Transport t, const uint8_t* req, uint16_t len, uint8_t* resp,
-                   uint16_t cap, uint16_t& out)
+                   uint16_t cap, uint16_t& out, uint32_t* link_token = nullptr)
   {
     uint16_t forwarded = 0;
     CHECK(!forwarder_(ctx_, t, req, len, resp, cap, forwarded));  // RADIO 不转发
@@ -347,6 +347,10 @@ class FakeExec
       resp[i] = req[len - i];
     }
     out = len;
+    if (link_token != nullptr)
+    {
+      *link_token = 1U;
+    }
   }
   void ControlHere(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap,
                    uint16_t& out)
@@ -356,11 +360,13 @@ class FakeExec
       out = Control::StatusOnly(req[0], Control::kStatusUnsupported, resp, cap);
     }
   }
-  void LinkLost(Transport t)
+  void LinkLost(Transport t, uint32_t token = 1U)
   {
+    (void)token;
     CHECK(t == Transport::RADIO);
     ++lost;
   }
+  void ObserveActivity(Transport, const uint8_t*, uint16_t) {}
 
   std::function<bool(const uint8_t*, uint16_t, uint8_t*, uint16_t, uint16_t&)> control;
   std::vector<uint8_t> last;  ///< 上一条执行的命令 / the last command executed

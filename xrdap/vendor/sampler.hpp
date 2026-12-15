@@ -82,7 +82,8 @@ class SamplerCore
   }
   ~SamplerCore() = default;
 
-  /// @brief 校验并读各 AP 的 CSW（使用已填入 items_[0..count) 的条目）/ Save configuration
+  /// @brief 校验并读各 AP 的 CSW（使用已填入 items_[0..count) 的条目）/ Save
+  /// configuration
   ///        and read every AP's CSW for items_[0..count).
   uint8_t ApplyItems(uint16_t count, uint32_t period_us, bool stop_on_full,
                      uint32_t session);
@@ -181,6 +182,7 @@ class SamplerCore
   ApCsw csw_[kMaxAps];
   uint8_t csw_count_ = 0U;
   MemAp::ApState cached_ap_{};
+  bool cached_ap_set_ = false;
   uint32_t cached_csw_epoch_ = 0U;
 
   // SampleTick 使用的工作缓冲，放在对象内以保持任务栈深度不变 / Scratch buffers used by
@@ -227,6 +229,10 @@ class Sampler : public SamplerCore
     {
       return status;
     }
+    if (!keep_(keep_ctx_, session))
+    {
+      return kStatusNoTarget;
+    }
     ClearFrames();
     ++gen_;
     active_.store(1U, std::memory_order_relaxed);
@@ -254,6 +260,10 @@ class Sampler : public SamplerCore
     if (status != kStatusOk)
     {
       return status;
+    }
+    if (!keep_(keep_ctx_, session))
+    {
+      return kStatusNoTarget;
     }
     ClearFrames();
     ++gen_;
@@ -337,13 +347,20 @@ class Sampler : public SamplerCore
   ///         to sample has already come, to run again without waiting.
   bool Sample(TickTimer& timer)
   {
-    MemAp::Access access(mem_);
-    uint32_t count = Ticks();
     if (!Active())
     {
       StopTimer(timer);
       return false;
     }
+    if (!keep_(keep_ctx_, session_))
+    {
+      active_.store(0U, std::memory_order_relaxed);
+      mem_.InvalidateSelect();
+      StopTimer(timer);
+      return false;
+    }
+    MemAp::Access access(mem_);
+    uint32_t count = Ticks();
     if (gen_ != run_gen_)
     {
       // 新的一次采样：计数清零后再开定时器，节拍 0 马上采 / A new run: the count is
@@ -376,6 +393,7 @@ class Sampler : public SamplerCore
       if (!keep_(keep_ctx_, session_))
       {
         active_.store(0U, std::memory_order_relaxed);
+        mem_.InvalidateSelect();
         StopTimer(timer);
         return false;
       }
