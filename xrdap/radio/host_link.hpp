@@ -96,6 +96,29 @@ class HostLink
     }
   }
 
+  /// @brief Host 侧接收空口 UART 包：拒绝 kUartConfig，仅在收到带 rx_credit 的
+  ///        kUartData/kUartAck 时确认对端支持无线串口 / Host-side UART packet RX:
+  ///        rejects kUartConfig and confirms UART capability only on credit-bearing
+  ///        kUartData/kUartAck.
+  bool ReceiveHostUartPacket(const uint8_t* packet, int size, uint32_t now_us)
+  {
+    if (uart_ == nullptr || packet == nullptr || size < kHeader ||
+        !IsUartPacket(packet[0]))
+    {
+      return false;
+    }
+    if (!uart_->OnPacket(packet, size, now_us, false))
+    {
+      return false;
+    }
+    if (packet[0] == kUartAck || packet[0] == kUartData)
+    {
+      NotePeerUartConfirmed();
+      return true;
+    }
+    return false;
+  }
+
   /// @brief 主动探测对端是否支持无线串口子信道（发送零载荷 UART_ACK(ACK_REQ)
   /// 并等待应答）；仅确认成功后才允许切换串口路由；流水线繁忙时转为异步排入调度，不吞掉
   ///        在途 kAnswer / Probe whether the active peer supports wireless UART before
@@ -133,9 +156,8 @@ class HostLink
       {
         radio.Poll();
         const int n = radio.Receive(rx);
-        if (n >= kHeader && IsUartPacket(rx[0]) && uart_->OnPacket(rx, n, NowUs()))
+        if (ReceiveHostUartPacket(rx, n, NowUs()))
         {
-          NotePeerUartConfirmed();
           heard_peer_us_ = NowUs();
           return true;
         }
@@ -273,10 +295,14 @@ class HostLink
           break;
         }
         now = NowUs();
-        if (!peer_lost_ && uart_->OnPacket(rx, n, now))
+        if (!peer_lost_ && n >= kHeader && IsUartPacket(rx[0]) &&
+            uart_->OnPacket(rx, n, now, false))
         {
           heard_peer_us_ = now;
-          NotePeerUartConfirmed();
+          if (rx[0] == kUartAck || rx[0] == kUartData)
+          {
+            NotePeerUartConfirmed();
+          }
         }
       }
     }
@@ -471,9 +497,10 @@ class HostLink
         heard_peer_us_ = now;
         if (n < kHeader || rx[0] != kAnswer)
         {
-          if (uart_ != nullptr && !peer_lost_ && n >= kHeader && IsUartPacket(rx[0]))
+          if (uart_ != nullptr && !peer_lost_ && n >= kHeader && IsUartPacket(rx[0]) &&
+              uart_->OnPacket(rx, n, now, false))
           {
-            if (uart_->OnPacket(rx, n, now))
+            if (rx[0] == kUartAck || rx[0] == kUartData)
             {
               NotePeerUartConfirmed();
             }
@@ -962,9 +989,10 @@ class HostLink
         }
         if (n < kHeader || rx[0] != kAnswer || rx[1] != sequence)
         {
-          if (uart_ != nullptr && !peer_lost_ && n >= kHeader && IsUartPacket(rx[0]))
+          if (uart_ != nullptr && !peer_lost_ && n >= kHeader && IsUartPacket(rx[0]) &&
+              uart_->OnPacket(rx, n, NowUs(), false))
           {
-            if (uart_->OnPacket(rx, n, NowUs()))
+            if (rx[0] == kUartAck || rx[0] == kUartData)
             {
               NotePeerUartConfirmed();
             }

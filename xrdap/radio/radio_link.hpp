@@ -398,10 +398,7 @@ class RadioLink
     auto* self = static_cast<RadioLink*>(ctx);
     if (self->uart_port_ != nullptr)
     {
-      if (self->uart_channel_.OnPacket(packet, size, now_us))
-      {
-        self->host_.NotePeerUartConfirmed();
-      }
+      (void)self->host_.ReceiveHostUartPacket(packet, size, now_us);
     }
   }
 

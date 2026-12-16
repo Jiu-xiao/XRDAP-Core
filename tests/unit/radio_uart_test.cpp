@@ -3509,3 +3509,128 @@ TEST(radio_r18_link_state_edge_cases)
     CHECK_EQ(pa.Channel(), peer_moved_ch);
   }
 }
+
+TEST(radio_role_reversal_stale_config_does_not_preempt_credit_handshake)
+{
+  // Bugfix regression: if Node B previously acted as UART Host (setting
+  // has_desired_cfg_), switching back to Remote retains cfg_pending_=true across
+  // ResetSession(). Remote must never transmit kUartConfig (nor block TX on stale
+  // cfg_pending_/cfg_blocked_), and Host must only confirm UART handshake on
+  // credit-bearing kUartAck/kUartData. Otherwise Host opens with optimistic
+  // peer_rx_credit_=237 and overflows a 128 B Remote UART buffer (237 - 128 = 109 B).
+  Air air;
+  VirtualClock::StartBeforeWrap(VirtualClock::kLeadUs);
+  FakeRadio ra(air);
+  FakeRadio rb(air);
+  FakeExec exec_a;
+  FakeExec exec_b;
+  FakeStore store_a;
+  FakeStore store_b;
+  uint8_t uid_a[kUidSize]{};
+  uint8_t uid_b[kUidSize]{};
+  std::memcpy(uid_a, kUidA, kUidSize);
+  std::memcpy(uid_b, kUidB, kUidSize);
+  RadioLink<FakeRadio, FakeExec, 2, 237U> a(ra, exec_a, store_a, uid_a);
+  RadioLink<FakeRadio, FakeExec, 2, 237U> b(rb, exec_b, store_b, uid_b);
+  Settings sa{};
+  sa.paired = 1;
+  sa.link_id = LinkId(uid_a, uid_b);
+  sa.rate = Rate::kHigh;
+  Settings sb = sa;
+  a.Begin(sa, false);
+  b.Begin(sb, false);
+  FakeUartPort uart_a;
+  FakeUartPort uart_b;
+  uart_b.rx_cap = 128U;
+  a.SetUartPort(&uart_a);
+  b.SetUartPort(&uart_b);
+
+  // 1. Node B runs a brief UART Host session and records desired config 921600,
+  //    then closes and reverts to idle AUTO (leaving has_desired_cfg_ set in B).
+  rb.on_poll = [&]() { (void)a.Service(); };
+  b.SetUartActive(true);
+  for (int i = 0; i < 600 && !b.UartUseRemote(); ++i)
+  {
+    (void)b.Service();
+    (void)a.Service();
+    VirtualClock::Advance(1'000U);
+  }
+  CHECK(b.UartUseRemote());
+  CHECK(b.RequestUartConfig({921600U, 8U, 0U, 0U, Control::kUartLineDtr}));
+  PumpBoth(a, b, 30'000U);
+  b.SetUartActive(false);
+  PumpBoth(a, b, 5'500'000U);
+  CHECK(!b.UartUseRemote());
+  rb.on_poll = nullptr;
+
+  // Trigger Role::LOCAL -> AUTO on B via control ops (reproduces Step A -> Step B flow)
+  // so B's ResetSession() re-arms cfg_pending_ = true while uart_a.apply_calls stays 0.
+  const uint8_t req_local[2] = {Op::kRole, static_cast<uint8_t>(Role::LOCAL)};
+  uint8_t ctrl_resp[64] = {};
+  uint16_t ctrl_out = 0;
+  CHECK(b.HandleControl(req_local, sizeof(req_local), ctrl_resp, sizeof(ctrl_resp),
+                        ctrl_out));
+  CHECK_EQ(ctrl_resp[1], Status::kOk);
+  const uint8_t req_auto[2] = {Op::kSetRole, static_cast<uint8_t>(RoleSetting::AUTO)};
+  CHECK(b.HandleControl(req_auto, sizeof(req_auto), ctrl_resp, sizeof(ctrl_resp),
+                        ctrl_out));
+  CHECK_EQ(ctrl_resp[1], Status::kOk);
+  CHECK(b.UartChannel().ConfigPending());
+  const uint32_t a_apply_before = uart_a.apply_calls;
+
+  // 2. Now Node A opens wireless UART while B has cfg_pending_=true and rx_cap=128.
+  ra.on_poll = [&]() { (void)b.Service(); };
+  bool saw_remote_uart_cfg = false;
+  air.lose = [&](const Flight& f)
+  {
+    if (f.from == &rb && !f.data.empty() && f.data[0] == kUartConfig)
+    {
+      saw_remote_uart_cfg = true;
+    }
+    return false;
+  };
+  a.SetUartActive(true);
+  for (int i = 0; i < 1500 && !a.UartUseRemote(); ++i)
+  {
+    (void)a.Service();
+    (void)b.Service();
+    VirtualClock::Advance(1'000U);
+  }
+  CHECK(!saw_remote_uart_cfg);
+  CHECK(a.UartUseRemote());
+  CHECK(b.RemoteUartActive());
+  CHECK_EQ(a.UartChannel().PeerRxCredit(), 128U);
+  CHECK_EQ(uart_a.apply_calls, a_apply_before);
+
+  // 3. Push 512 B from A -> B (128 B cap, slow DMA drain + physical TX->RX loopback)
+  //    and confirm 512/512 B return to A with ZERO drops on either side.
+  const Bytes payload = Pattern(512U, 19U);
+  uart_a.PushTx(payload);
+  size_t b_forwarded = 0U;
+  for (int tick = 0; tick < 2000 && uart_a.rx_log.size() < payload.size(); ++tick)
+  {
+    (void)a.Service();
+    (void)b.Service();
+    if (uart_b.rx_log.size() > b_forwarded)
+    {
+      uart_b.PushTx(
+          Bytes(uart_b.rx_log.begin() + static_cast<std::ptrdiff_t>(b_forwarded),
+                uart_b.rx_log.end()));
+      b_forwarded = uart_b.rx_log.size();
+    }
+    // Simulate 115200 baud draining ~11 B per 1 ms tick from B's UART DMA TX buffer.
+    if ((tick % 2) == 1)
+    {
+      uart_b.DrainRx(22U);
+    }
+    uart_a.DrainRx(2048U);
+    VirtualClock::Advance(1'000U);
+  }
+  CHECK_EQ(a.UartStats().tx_drop, 0U);
+  CHECK_EQ(b.UartStats().rx_drop, 0U);
+  CHECK_EQ(b.UartStats().tx_drop, 0U);
+  CHECK_EQ(a.UartStats().rx_drop, 0U);
+  CHECK_EQ(uart_a.rx_log.size(), payload.size());
+  CHECK(uart_a.rx_log == payload);
+  CHECK_EQ(uart_a.apply_calls, a_apply_before);
+}

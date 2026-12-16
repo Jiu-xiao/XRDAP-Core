@@ -301,14 +301,15 @@ class RadioUartChannelBase
   /// @brief 从本地端口拉取待发字节到聚合缓冲，并检查本地 RX 信用恢复 / Pull pending TX
   ///        bytes into the coalescing buffer and check local RX credit recovery.
   /// @return 本地聚合缓冲非空或本轮拉到数据时为 true / true if TX data is staged.
-  bool PollTx(uint32_t now_us, uint16_t max_payload)
+  bool PollTx(uint32_t now_us, uint16_t max_payload, bool is_remote = false)
   {
     if (port_ == nullptr)
     {
       return false;
     }
+    const bool tx_cfg_blocked = !is_remote && cfg_blocked_;
     const uint16_t max_chunk = EffectiveMaxChunk(max_payload);
-    if (!cfg_blocked_ && max_chunk > stage_len_)
+    if (!tx_cfg_blocked && max_chunk > stage_len_)
     {
       const uint16_t room = static_cast<uint16_t>(max_chunk - stage_len_);
       const uint16_t got = port_->ReadTx(stage_buf_ + stage_len_, room);
@@ -347,11 +348,13 @@ class RadioUartChannelBase
     {
       return false;
     }
+    const bool tx_cfg_pending = !is_remote && cfg_pending_;
+    const bool tx_cfg_blocked = !is_remote && cfg_blocked_;
     if (cfg_ack_pending_)
     {
       return true;
     }
-    if (!inflight_active_ && cfg_pending_ &&
+    if (!inflight_active_ && tx_cfg_pending &&
         (cfg_retries_ == 0U ||
          static_cast<uint32_t>(now_us - cfg_sent_us_) >= kConfigRetryUs))
     {
@@ -366,7 +369,8 @@ class RadioUartChannelBase
         return true;
       }
     }
-    else if (!cfg_pending_ && !cfg_blocked_ && stage_len_ > 0U && peer_rx_credit_ > 0U)
+    else if (!tx_cfg_pending && !tx_cfg_blocked && stage_len_ > 0U &&
+             peer_rx_credit_ > 0U)
     {
       const uint16_t max_chunk = EffectiveMaxChunk(max_payload);
       const uint16_t send_cap = max_chunk < peer_rx_credit_ ? max_chunk : peer_rx_credit_;
@@ -380,7 +384,8 @@ class RadioUartChannelBase
         return true;
       }
     }
-    else if (!cfg_pending_ && !cfg_blocked_ && stage_len_ > 0U && peer_rx_credit_ == 0U &&
+    else if (!tx_cfg_pending && !tx_cfg_blocked && stage_len_ > 0U &&
+             peer_rx_credit_ == 0U &&
              (!has_credit_probe_ ||
               static_cast<uint32_t>(now_us - last_credit_probe_us_) >= kCreditProbeUs))
     {
@@ -403,7 +408,7 @@ class RadioUartChannelBase
       }
     }
     const uint16_t max_chunk = EffectiveMaxChunk(max_payload);
-    return !cfg_blocked_ && stage_len_ < max_chunk && port_->HasTxData();
+    return !tx_cfg_blocked && stage_len_ < max_chunk && port_->HasTxData();
   }
 
   /// @brief 按优先级生成下一包待发射的无线串口帧（零阻塞）/ Build the next outgoing
@@ -447,6 +452,9 @@ class RadioUartChannelBase
       credit_stall_active_ = false;
     }
 
+    const bool tx_cfg_pending = !is_remote && cfg_pending_;
+    const bool tx_cfg_blocked = !is_remote && cfg_blocked_;
+
     // 1. kUartConfigAck（最高优先级，仅 12 B）
     if (cfg_ack_pending_)
     {
@@ -459,8 +467,8 @@ class RadioUartChannelBase
       return n;
     }
 
-    // 2. kUartConfig 下发与重试（先排空在途旧线参 kUartData）
-    if (!inflight_active_ && cfg_pending_ &&
+    // 2. kUartConfig 下发与重试（仅 Host 侧发往 Remote；先排空在途旧线参 kUartData）
+    if (!inflight_active_ && tx_cfg_pending &&
         (cfg_retries_ == 0U ||
          static_cast<uint32_t>(now_us - cfg_sent_us_) >= kConfigRetryUs))
     {
@@ -535,9 +543,10 @@ class RadioUartChannelBase
       }
     }
 
-    // 4. 新 kUartData（满足字节阈值或 2 ms 聚合超时，且受 peer_rx_credit_ 限流；若有待
+    // 4. 新 kUartData（满足字节阈值或 2 ms 聚合超时，且受 peer_rx_credit_ 限流；Host
+    // 侧若有待
     //    确认或已失败的线参数，阻断新数据以免在错误串口参数下污染目标）
-    if (!cfg_pending_ && !cfg_blocked_ && !inflight_active_ && stage_len_ > 0U &&
+    if (!tx_cfg_pending && !tx_cfg_blocked && !inflight_active_ && stage_len_ > 0U &&
         peer_rx_credit_ > 0U)
     {
       const uint16_t send_cap = max_chunk < peer_rx_credit_ ? max_chunk : peer_rx_credit_;
@@ -607,7 +616,7 @@ class RadioUartChannelBase
       return n;
     }
 
-    if (!cfg_pending_ && !cfg_blocked_ && !inflight_active_ && stage_len_ > 0U &&
+    if (!tx_cfg_pending && !tx_cfg_blocked && !inflight_active_ && stage_len_ > 0U &&
         peer_rx_credit_ == 0U &&
         (!has_credit_probe_ ||
          static_cast<uint32_t>(now_us - last_credit_probe_us_) >= kCreditProbeUs))
@@ -631,7 +640,10 @@ class RadioUartChannelBase
 
   /// @brief 处理收到的空口包；属于 Kind 9..12 时消费并返回 true / Handle an incoming
   ///        air packet; consumes Kind 9..12 and returns true.
-  bool OnPacket(const uint8_t* packet, int size, uint32_t now_us)
+  /// @param allow_rx_config 是否接受对端发来的 kUartConfig（Host 侧应传 false）/
+  ///        Whether incoming kUartConfig is accepted (Host passes false).
+  bool OnPacket(const uint8_t* packet, int size, uint32_t now_us,
+                bool allow_rx_config = true)
   {
     (void)now_us;
     if (port_ == nullptr || packet == nullptr || size < kHeader ||
@@ -712,6 +724,10 @@ class RadioUartChannelBase
 
       case kUartConfig:
       {
+        if (!allow_rx_config)
+        {
+          return false;
+        }
         UartConfigPacket pkt{};
         if (!ParseUartConfig(packet, size, pkt))
         {

@@ -551,7 +551,7 @@ class RemoteLink
       return false;
     }
     const uint16_t max_payload = static_cast<uint16_t>(radio.MaxPayload());
-    (void)uart_->PollTx(now, max_payload);
+    (void)uart_->PollTx(now, max_payload, true);
     const uint16_t pkt_len =
         uart_->BuildNextTx(now, max_payload, port_.Tx(), max_payload, true);
     if (pkt_len == 0U)
