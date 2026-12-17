@@ -940,6 +940,10 @@ class HostLink
   // DAP_ExecuteCommands may have only a byte or two of room left.
   static uint16_t Fail(const uint8_t* req, uint8_t* resp, uint16_t cap)
   {
+    if (req != nullptr && req[0] == Byte(DapCmd::TRANSFER_ABORT))
+    {
+      return 0U;
+    }
     if (cap >= 1U)
     {
       resp[0] = req[0];
