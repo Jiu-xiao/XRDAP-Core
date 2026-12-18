@@ -341,6 +341,7 @@ bool ParseUartConfigAck(const uint8_t* packet, int size, UartConfigAckPacket& ou
 
 Reassembler::Result Reassembler::Add(const uint8_t* packet, int size, uint16_t fragment)
 {
+  last_fragment_new_ = false;
   if (size < kHeader || fragment == 0U)
   {
     return Result::REJECTED;
@@ -374,12 +375,15 @@ Reassembler::Result Reassembler::Add(const uint8_t* packet, int size, uint16_t f
     count_ = count;
     total_ = total;
   }
-  if (length != 0U)
+  const uint16_t bit = static_cast<uint16_t>(1U << index);
+  const bool is_new = (mask_ & bit) == 0U;
+  if (length != 0U && is_new)
   {
     std::memcpy(buffer_ + static_cast<uint32_t>(index) * fragment, packet + kHeader,
                 length);
   }
-  mask_ = static_cast<uint16_t>(mask_ | 1U << index);
+  mask_ = static_cast<uint16_t>(mask_ | bit);
+  last_fragment_new_ = is_new;
   if (mask_ != static_cast<uint16_t>((1U << count) - 1U))
   {
     return Result::INCOMPLETE;

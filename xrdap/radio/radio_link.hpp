@@ -310,6 +310,9 @@ class RadioLink
       CancelActiveGesture();
     }
     safe_mode_ = safe_mode;
+    pipe_barrier_pending_ = false;
+    pipe_barrier_resp_pending_ = false;
+    usb_poisoned_epoch_valid_ = false;
     exec_.SetForwarder(&RadioLink::ForwardHook, this);
     Apply();
   }
@@ -346,6 +349,9 @@ class RadioLink
       (void)peer_store;
     }
     safe_mode_ = safe_mode;
+    pipe_barrier_pending_ = false;
+    pipe_barrier_resp_pending_ = false;
+    usb_poisoned_epoch_valid_ = false;
     exec_.SetForwarder(&RadioLink::ForwardHook, this);
     Apply();
   }
@@ -644,7 +650,7 @@ class RadioLink
     }
     if constexpr (WindowSize > 1U)
     {
-      if (PipelineActive() || host_.InFlight() > 0U)
+      if (PipelineActive() || InFlight() > 0U)
       {
         PumpUsbPipeline();
       }
@@ -689,7 +695,12 @@ class RadioLink
             (setting_ == RoleSetting::AUTO && session_wireless_));
   }
 
-  uint8_t InFlight() const { return host_.InFlight(); }
+  uint8_t InFlight() const
+  {
+    return static_cast<uint8_t>(
+        host_.InFlight() +
+        ((pipe_barrier_pending_ || pipe_barrier_resp_pending_) ? 1U : 0U));
+  }
 
   bool PipelineHot() const
   {
@@ -726,7 +737,7 @@ class RadioLink
       uart_needs = probe_due || host_uart_ready || remote_uart_ready;
     }
     return pair_requested_ || port_.Pairing() || radio_start_failed_ ||
-           PipelineActive() || host_.InFlight() > 0U || uart_needs ||
+           PipelineActive() || InFlight() > 0U || uart_needs ||
            (!port_.Radio().Sending() &&
             (remote_.Answering() || remote_.HasQueuedAnswer()));
   }
@@ -1122,7 +1133,8 @@ class RadioLink
   {
     if constexpr (PeerSlots > 1U)
     {
-      const uint8_t eff_slot = EffectiveRadioSlot();
+      const uint8_t eff_slot =
+          mp_.usb_reapply_pending ? mp_.running_radio_slot : EffectiveRadioSlot();
       settings_ = BuildSettingsForSlot(mp_.peers, eff_slot, settings_);
     }
   }
@@ -1238,8 +1250,8 @@ class RadioLink
     }
     if constexpr (PeerSlots > 1U)
     {
-      SyncActivePeerToSettings();
       mp_.usb_reapply_pending = false;
+      SyncActivePeerToSettings();
       mp_.running_radio_slot = EffectiveRadioSlot();
       mp_.running_pure_remote = IsPureRemoteMode();
     }
@@ -1442,7 +1454,8 @@ class RadioLink
     }
     else
     {
-      const uint8_t prev_eff_slot = EffectiveRadioSlot();
+      const uint8_t prev_eff_slot =
+          mp_.usb_reapply_pending ? mp_.running_radio_slot : EffectiveRadioSlot();
       PeerTableData updated = mp_.peers;
       if (target == 0xFFU)
       {
@@ -1467,10 +1480,12 @@ class RadioLink
       }
       mp_.peers_save_dirty = false;
       mp_.peers = updated;
-      const uint8_t next_eff_slot = EffectiveRadioSlot();
-      const bool active_affected = (target == 0xFFU) || (target == prev_eff_slot) ||
-                                   (target == mp_.peers.active_slot) ||
-                                   (next_eff_slot != prev_eff_slot);
+      const uint8_t next_eff_slot =
+          mp_.usb_reapply_pending ? mp_.running_radio_slot : EffectiveRadioSlot();
+      const bool active_affected =
+          (target == 0xFFU) || (target == prev_eff_slot) ||
+          (!mp_.usb_reapply_pending &&
+           (target == mp_.peers.active_slot || next_eff_slot != prev_eff_slot));
       SyncActivePeerToSettings();
       if (target == 0xFFU)
       {
@@ -1727,7 +1742,9 @@ class RadioLink
       mp_.peers_save_dirty = false;
       ++mp_.slot_table_gen;
       CancelActiveGesture();
-      settings_ = BuildSettingsForSlot(mp_.peers, EffectiveRadioSlot(), to_save);
+      const uint8_t eff_slot =
+          mp_.usb_reapply_pending ? mp_.running_radio_slot : EffectiveRadioSlot();
+      settings_ = BuildSettingsForSlot(mp_.peers, eff_slot, to_save);
     }
     else
     {
@@ -2250,31 +2267,106 @@ class RadioLink
     }
   }
 
-  void SubmitBlocking(uint32_t epoch, const uint8_t* resp, uint16_t len)
+  static bool SubmitUsbHook(void* ctx, uint32_t epoch, const uint8_t* resp, uint16_t len)
+  {
+    return static_cast<RadioLink*>(ctx)->SubmitUsb(epoch, resp, len);
+  }
+
+  bool SubmitUsb(uint32_t epoch, const uint8_t* resp, uint16_t len)
   {
     if (usb_submit_ == nullptr)
     {
-      return;
+      return true;
+    }
+    if (usb_poisoned_epoch_valid_)
+    {
+      if (epoch == usb_poisoned_epoch_)
+      {
+        // 该 USB epoch 已出现不可恢复的提交缺口，禁止再提交同 epoch 后续应答。
+        return true;
+      }
+      usb_poisoned_epoch_valid_ = false;
+    }
+    return usb_submit_(usb_ctx_, epoch, resp, len);
+  }
+
+  bool SubmitBlocking(uint32_t epoch, const uint8_t* resp, uint16_t len)
+  {
+    if (usb_submit_ == nullptr)
+    {
+      return true;
     }
     const uint32_t deadline = NowUs() + kUsbSubmitTimeoutUs;
-    while (!usb_submit_(usb_ctx_, epoch, resp, len))
+    while (!SubmitUsb(epoch, resp, len))
     {
       port_.Radio().Poll();
       if (static_cast<int32_t>(NowUs() - deadline) >= 0)
       {
-        break;
+        return false;
       }
+    }
+    return true;
+  }
+
+  bool DrainUsbPipeline(bool teardown = true)
+  {
+    if constexpr (WindowSize <= 1U)
+    {
+      (void)teardown;
+      return true;
+    }
+    else
+    {
+      if (teardown)
+      {
+        if (pipe_barrier_resp_pending_)
+        {
+          if (!SubmitBlocking(pipe_barrier_epoch_, pipe_resp_, pipe_barrier_resp_len_))
+          {
+            usb_poisoned_epoch_valid_ = true;
+            usb_poisoned_epoch_ = pipe_barrier_epoch_;
+          }
+          pipe_barrier_resp_pending_ = false;
+        }
+        if (host_.InFlight() > 0U &&
+            !host_.DrainPipeline(&RadioLink::SubmitUsbHook, this, false))
+        {
+          const uint32_t ep = host_.HeadEpoch();
+          usb_poisoned_epoch_valid_ = true;
+          usb_poisoned_epoch_ = ep;
+          host_.DiscardPipeline();
+        }
+        if (pipe_barrier_pending_)
+        {
+          usb_poisoned_epoch_valid_ = true;
+          usb_poisoned_epoch_ = pipe_barrier_epoch_;
+          pipe_barrier_pending_ = false;
+        }
+        return !usb_poisoned_epoch_valid_;
+      }
+      if (host_.InFlight() > 0U)
+      {
+        return host_.DrainPipeline(&RadioLink::SubmitUsbHook, this, false);
+      }
+      return true;
     }
   }
 
-  void DrainUsbPipeline()
+  void ExecuteBarrierAndSubmit(uint16_t len, uint32_t epoch)
   {
-    if constexpr (WindowSize > 1U)
+    uint16_t out = 0U;
+    if (!OnUsbCommand(Transport::USB, pipe_req_, len, pipe_resp_, sizeof(pipe_resp_),
+                      out))
     {
-      if (host_.InFlight() > 0U)
-      {
-        host_.DrainPipeline(usb_submit_, usb_ctx_);
-      }
+      exec_.ExecuteHere(Transport::USB, pipe_req_, len, pipe_resp_, sizeof(pipe_resp_),
+                        out);
+    }
+    exec_.ObserveActivity(Transport::USB, pipe_req_, len);
+    if (!SubmitBlocking(epoch, pipe_resp_, out))
+    {
+      pipe_barrier_epoch_ = epoch;
+      pipe_barrier_resp_len_ = out;
+      pipe_barrier_resp_pending_ = true;
     }
   }
 
@@ -2286,9 +2378,27 @@ class RadioLink
     }
     else
     {
+      if (pipe_barrier_resp_pending_)
+      {
+        if (!SubmitUsb(pipe_barrier_epoch_, pipe_resp_, pipe_barrier_resp_len_))
+        {
+          return;
+        }
+        pipe_barrier_resp_pending_ = false;
+      }
       if (host_.InFlight() > 0U)
       {
-        (void)host_.PollPipeline(NowUs(), usb_submit_, usb_ctx_);
+        (void)host_.PollPipeline(NowUs(), &RadioLink::SubmitUsbHook, this);
+      }
+      if (pipe_barrier_pending_)
+      {
+        if (host_.InFlight() > 0U)
+        {
+          return;
+        }
+        pipe_barrier_pending_ = false;
+        ExecuteBarrierAndSubmit(pipe_barrier_len_, pipe_barrier_epoch_);
+        return;
       }
       bool added = false;
       while (PipelineActive() && host_.HasPipelineRoom())
@@ -2306,26 +2416,24 @@ class RadioLink
                                 IsCommand(pipe_req_, len, DapCmd::DISCONNECT);
         if (is_barrier)
         {
-          DrainUsbPipeline();
-          uint16_t out = 0U;
-          if (!OnUsbCommand(Transport::USB, pipe_req_, len, pipe_resp_,
-                            sizeof(pipe_resp_), out))
+          if (!DrainUsbPipeline(false))
           {
-            exec_.ExecuteHere(Transport::USB, pipe_req_, len, pipe_resp_,
-                              sizeof(pipe_resp_), out);
+            pipe_barrier_pending_ = true;
+            pipe_barrier_len_ = len;
+            pipe_barrier_epoch_ = epoch;
+            return;
           }
-          exec_.ObserveActivity(Transport::USB, pipe_req_, len);
-          SubmitBlocking(epoch, pipe_resp_, out);
-          break;
+          ExecuteBarrierAndSubmit(len, epoch);
+          return;
         }
         replay_.Note(pipe_req_, len);
         exec_.ObserveActivity(Transport::USB, pipe_req_, len);
-        (void)host_.EnqueueAsync(pipe_req_, len, epoch, usb_submit_, usb_ctx_);
+        (void)host_.EnqueueAsync(pipe_req_, len, epoch, &RadioLink::SubmitUsbHook, this);
         added = true;
       }
       if (added && host_.InFlight() > 0U)
       {
-        (void)host_.PollPipeline(NowUs(), usb_submit_, usb_ctx_);
+        (void)host_.PollPipeline(NowUs(), &RadioLink::SubmitUsbHook, this);
       }
     }
   }
@@ -2352,6 +2460,13 @@ class RadioLink
   void* usb_ctx_ = nullptr;
   uint8_t pipe_req_[kPipeBufSize] = {};
   uint8_t pipe_resp_[kPipeBufSize] = {};
+  bool pipe_barrier_pending_ = false;
+  uint16_t pipe_barrier_len_ = 0U;
+  uint32_t pipe_barrier_epoch_ = 0U;
+  bool pipe_barrier_resp_pending_ = false;
+  uint16_t pipe_barrier_resp_len_ = 0U;
+  bool usb_poisoned_epoch_valid_ = false;
+  uint32_t usb_poisoned_epoch_ = 0U;
 
   bool session_wireless_ = false;
   bool session_local_ = false;

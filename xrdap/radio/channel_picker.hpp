@@ -152,7 +152,7 @@ class ChannelPicker
     {
       NoteStray(from, session_.Session());
     }
-    port_.TuneTo(kControlChannel);
+    (void)port_.TuneTo(kControlChannel);
     return PingResult::TIMEOUT;
   }
 
@@ -208,9 +208,12 @@ class ChannelPicker
 
   // 测一个点；调用方之后回到原信道。 / Measure one point; the caller returns to its
   // channel afterwards.
-  ChannelSample Measure(uint8_t channel)
+  bool Measure(uint8_t channel, ChannelSample& out)
   {
-    port_.TuneTo(channel);
+    if (!port_.TuneTo(channel))
+    {
+      return false;
+    }
     LibXR::Timebase::DelayMicroseconds(Profile::kSettleUs);
     RssiMeter meter;
     const uint32_t begin = NowUs();
@@ -218,7 +221,8 @@ class ChannelPicker
     {
       meter.Add(port_.Radio().RssiInstant());
     } while (NowUs() - begin < Profile::kDwellUs);
-    return meter.Result();
+    out = meter.Result();
+    return true;
   }
 
   void ScanAll()
@@ -230,13 +234,14 @@ class ChannelPicker
       for (uint8_t idx = 0; idx < Profile::kScanCount; ++idx)
       {
         const uint8_t channel = Profile::ScanChannel(idx);
-        if (IsChannel(channel))
+        ChannelSample sample{};
+        if (IsChannel(channel) && Measure(channel, sample))
         {
-          channels_.Merge(channel, Measure(channel));
+          channels_.Merge(channel, sample);
         }
       }
     }
-    port_.TuneTo(back);
+    (void)port_.TuneTo(back);
   }
 
   // 该用的数据信道：锁定的，或扫描里最好的（按 link_id 分散平局起点）；都没有时为 F。
@@ -327,7 +332,15 @@ class ChannelPicker
       {
         continue;
       }
-      port_.TuneTo(target);
+      if (!port_.TuneTo(target))
+      {
+        if (acked)
+        {
+          NoteStray(target, session);
+          return PingResult::TIMEOUT;
+        }
+        continue;
+      }
       const uint32_t ping_budget = acked ? port_.kPingBudgetUs : port_.kPingOnceUs;
       const PingResult confirmed = port_.PingEx(session, ping_budget, false, use_renew);
       if (confirmed == PingResult::OK)
@@ -351,7 +364,14 @@ class ChannelPicker
           return PingResult::OK;
         }
       }
-      port_.TuneTo(from);
+      if (!port_.TuneTo(from))
+      {
+        if (acked)
+        {
+          NoteStray(target, session);
+        }
+        return PingResult::TIMEOUT;
+      }
       if (confirmed == PingResult::PEER_RESET)
       {
         if (use_renew && renew_confirmed != nullptr)
@@ -409,7 +429,10 @@ class ChannelPicker
     auto probe_stray = [&](uint8_t ch, uint16_t hint_session, bool& hit) -> PingResult
     {
       hit = false;
-      port_.TuneTo(ch);
+      if (!port_.TuneTo(ch))
+      {
+        return PingResult::TIMEOUT;
+      }
       const bool same = (hint_session == session);
       const PingResult res =
           port_.PingEx(session, port_.kPingBudgetUs, false, same && renew_only);
@@ -452,7 +475,14 @@ class ChannelPicker
         return res;
       }
     }
-    port_.TuneTo(kControlChannel);
+    if (!port_.TuneTo(kControlChannel))
+    {
+      if (left != kControlChannel)
+      {
+        NoteStray(left, session);
+      }
+      return PingResult::TIMEOUT;
+    }
     const PingResult res = port_.PingEx(session, kRendezvousUs, false, renew_only);
     if (res == PingResult::OK || res == PingResult::PEER_RESET)
     {

@@ -72,7 +72,9 @@ class RemoteLink
       // WindowSize > 1 时，只要当前包已交给底层发射（answer_index_ >= answer_count_）、
       // 没有挂起的控制应用回调、且发送队列未满、下一个缓存槽没被发射占用，就继续收下一条
       // 命令并与空中发射重叠执行 SWD。
-      if ((answering_ && (answer_index_ < answer_count_ || done_pending_)) ||
+      const bool active_done_pending =
+          done_pending_ || (answering_ && cache_[answer_slot_].done_pending);
+      if ((answering_ && (answer_index_ < answer_count_ || active_done_pending)) ||
           tx_q_count_ >= WindowSize || SlotBusyForTx(cache_next_))
       {
         return;
@@ -88,7 +90,12 @@ class RemoteLink
     {
       if (lease_.Tick(now) == RemoteLease::Event::ENDED)
       {
+        const bool had_deferred = HasPendingDone();
         EndSession();
+        if (had_deferred)
+        {
+          answer_done_(ctx_);
+        }
       }
       if (port_.Channel() != kControlChannel && now - heard_host_us_ >= kChannelSilenceUs)
       {
@@ -200,6 +207,8 @@ class RemoteLink
     slot.seq = cmd_seq;
     slot.size = size;
     slot.valid = true;
+    slot.done_pending = done_pending_;
+    done_pending_ = false;
     cache_next_ = static_cast<uint8_t>((slot_idx + 1U) % WindowSize);
     expected_seq_ = static_cast<uint8_t>(cmd_seq + 1U);
     has_expected_seq_ = true;
@@ -231,6 +240,7 @@ class RemoteLink
         tx_q_head_ = 0U;
         tx_q_count_ = 0U;
         done_pending_ = false;
+        answer_failed_ = false;
         break;
       }
     }
@@ -247,6 +257,8 @@ class RemoteLink
     ClearCache();
     has_expected_seq_ = false;
     answering_ = false;
+    answer_failed_ = false;
+    done_pending_ = false;
     tx_q_head_ = 0U;
     tx_q_count_ = 0U;
     dap_answers_since_uart_ = 0U;
@@ -291,6 +303,8 @@ class RemoteLink
     ClearCache();
     has_expected_seq_ = false;
     answering_ = false;
+    answer_failed_ = false;
+    done_pending_ = false;
     tx_q_head_ = 0U;
     tx_q_count_ = 0U;
     dap_answers_since_uart_ = 0U;
@@ -304,6 +318,22 @@ class RemoteLink
     link_token_ = 0U;
     exec_.LinkLost(Transport::RADIO, lost);
     port_.TuneTo(kControlChannel);
+  }
+
+  bool HasPendingDone() const
+  {
+    if (done_pending_)
+    {
+      return true;
+    }
+    for (uint8_t i = 0U; i < WindowSize; ++i)
+    {
+      if (cache_[i].valid && cache_[i].done_pending)
+      {
+        return true;
+      }
+    }
+    return false;
   }
 
   bool ChangeChannel(int n, uint8_t sequence, uint32_t now)
@@ -364,7 +394,12 @@ class RemoteLink
     port_.SendPing(kPong, sequence, lease_.Session());
     if (changed)
     {
+      const bool had_deferred = HasPendingDone();
       EndSession();
+      if (had_deferred)
+      {
+        answer_done_(ctx_);
+      }
     }
     return true;
   }
@@ -435,6 +470,7 @@ class RemoteLink
     for (uint8_t i = 0U; i < WindowSize; ++i)
     {
       cache_[i].valid = false;
+      cache_[i].done_pending = false;
     }
     cache_next_ = 0U;
   }
@@ -484,6 +520,7 @@ class RemoteLink
     answer_index_ = 0;
     answer_packet_ = 0;
     answer_count_ = FragmentCount(cache_[slot_idx].size, port_.Fragment());
+    answer_failed_ = false;
     answering_ = true;
   }
 
@@ -533,7 +570,7 @@ class RemoteLink
         {
           answer_packet_ = 0;
           answer_index_ = answer_count_;
-          done_pending_ = false;
+          answer_failed_ = true;
         }
         return true;
       }
@@ -550,9 +587,11 @@ class RemoteLink
       {
         ++dap_answers_since_uart_;
       }
-      if (done_pending_)
+      const bool failed = answer_failed_;
+      answer_failed_ = false;
+      if (!failed && cache_[answer_slot_].done_pending)
       {
-        done_pending_ = false;
+        cache_[answer_slot_].done_pending = false;
         answer_done_(ctx_);
       }
     }
@@ -580,8 +619,8 @@ class RemoteLink
     {
       return false;
     }
-    return radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(pkt_len)) !=
-           LibXR::ErrorCode::BUSY;
+    return radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(pkt_len)) ==
+           LibXR::ErrorCode::OK;
   }
 
   struct AnswerSlot
@@ -589,6 +628,7 @@ class RemoteLink
     uint8_t seq = 0;
     uint16_t size = 0;
     bool valid = false;
+    bool done_pending = false;
     uint8_t data[kMaxMessage] = {};
   };
 
@@ -612,6 +652,7 @@ class RemoteLink
   uint32_t duplicates_ = 0;
   bool executing_ = false;
   bool done_pending_ = false;
+  bool answer_failed_ = false;
   bool answering_ = false;
   uint8_t answer_slot_ = 0;
   uint8_t answer_index_ = 0;

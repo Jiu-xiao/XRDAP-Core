@@ -193,7 +193,7 @@ class HostLink
     }
     else if (force_rebuild_)
     {
-      if (RebuildSession(true))
+      if (RebuildSession())
       {
         return true;
       }
@@ -369,6 +369,18 @@ class HostLink
   }
 
   uint8_t InFlight() const { return pipe_count_; }
+  uint32_t HeadEpoch() const { return pipe_count_ > 0U ? slots_[pipe_head_].epoch : 0U; }
+
+  void DiscardPipeline()
+  {
+    for (uint8_t i = 0U; i < WindowSize; ++i)
+    {
+      slots_[i].state = PipeSlot::State::FREE;
+    }
+    pipe_head_ = 0U;
+    pipe_tail_ = 0U;
+    pipe_count_ = 0U;
+  }
 
   bool HasPendingTx() const
   {
@@ -540,7 +552,8 @@ class HostLink
               session_.OnSent(now);
               progressed = true;
             }
-            else if (res == Reassembler::Result::INCOMPLETE)
+            else if (res == Reassembler::Result::INCOMPLETE &&
+                     slot.reassembler.LastFragmentNew())
             {
               slot.sent_us = now;
               slot.wait_us = kPacketWaitUs;
@@ -840,13 +853,14 @@ class HostLink
     }
   }
 
-  void DrainPipeline(SubmitRespFn submit_fn, void* ctx)
+  bool DrainPipeline(SubmitRespFn submit_fn, void* ctx, bool discard_on_usb_block = false)
   {
     if constexpr (WindowSize <= 1U)
     {
       (void)submit_fn;
       (void)ctx;
-      return;
+      (void)discard_on_usb_block;
+      return true;
     }
     else
     {
@@ -863,6 +877,7 @@ class HostLink
       const uint32_t overall_limit_us =
           kBudgetUs + max_exec_us + RadioPort<RadioT>::kTransmitBusyTimeoutUs;
       uint32_t stall_start_us = drain_begin_us;
+      bool usb_blocked = false;
       while (pipe_count_ > 0U)
       {
         const uint32_t now = NowUs();
@@ -879,7 +894,6 @@ class HostLink
             (now - stall_start_us >= RadioPort<RadioT>::kTransmitBusyTimeoutUs);
         if (head_stalled || overall_stalled)
         {
-          bool usb_blocked = false;
           bool dropped_non_done = false;
           for (uint8_t off = 0U; off < pipe_count_; ++off)
           {
@@ -889,29 +903,37 @@ class HostLink
               dropped_non_done = true;
               ++stats_.failures;
               s.resp_len = Fail(s.req, s.resp, sizeof(s.resp));
+              s.state = PipeSlot::State::DONE;
             }
-            if (!usb_blocked && submit_fn != nullptr)
-            {
-              if (!submit_fn(ctx, s.epoch, s.resp, s.resp_len))
-              {
-                // 保持严格 USB FIFO：队头提交失败后不得跳过继续提交后续应答。
-                usb_blocked = true;
-              }
-            }
-            s.state = PipeSlot::State::FREE;
           }
-          pipe_head_ = 0U;
-          pipe_tail_ = 0U;
-          pipe_count_ = 0U;
           if (dropped_non_done)
           {
             peer_lost_ = true;
             force_rebuild_ = true;
           }
+          while (pipe_count_ > 0U)
+          {
+            PipeSlot& head = slots_[pipe_head_];
+            if (submit_fn != nullptr &&
+                !submit_fn(ctx, head.epoch, head.resp, head.resp_len))
+            {
+              // 保持严格 USB FIFO：队头提交失败后保留该槽及后续已就绪应答，绝不跳过。
+              usb_blocked = true;
+              break;
+            }
+            head.state = PipeSlot::State::FREE;
+            pipe_head_ = static_cast<uint8_t>((pipe_head_ + 1U) % WindowSize);
+            --pipe_count_;
+          }
+          if (usb_blocked && discard_on_usb_block)
+          {
+            DiscardPipeline();
+          }
           break;
         }
       }
       (void)port_.FinishSending();
+      return !usb_blocked;
     }
   }
 
@@ -1092,7 +1114,8 @@ class HostLink
           }
           continue;
         }
-        if (answers.Add(rx, n, port_.Fragment()) == Reassembler::Result::COMPLETE)
+        const auto res = answers.Add(rx, n, port_.Fragment());
+        if (res == Reassembler::Result::COMPLETE)
         {
           pipe_sync_barrier_ = false;
           // 会话的下一条命令不必再从接收切出来。 / The next command of the session
@@ -1111,7 +1134,10 @@ class HostLink
           channels_.NoteExchange(sends > 1U);
           return true;
         }
-        deadline = NowUs() + kPacketWaitUs;
+        if (res == Reassembler::Result::INCOMPLETE && answers.LastFragmentNew())
+        {
+          deadline = NowUs() + kPacketWaitUs;
+        }
       }
       if (!reset && sends >= kDeafSends && NowUs() - heard >= kDeafUs)
       {
@@ -1285,9 +1311,11 @@ class HostLink
     return PingResult::TIMEOUT;
   }
 
-  bool RebuildSession(bool try_current_channel_first = false)
+  bool RebuildSession()
   {
     const bool reconfirm_uart = uart_confirmed_;
+    const uint8_t prev_channel = port_.Channel();
+    const uint16_t prev_session = session_.Session();
     peer_lost_ = true;
     renew_support_ = RenewSupport::UNKNOWN;
     uart_confirmed_ = false;
@@ -1298,11 +1326,12 @@ class HostLink
     {
       uart_->ResetSession();
     }
+    if (prev_channel != kControlChannel)
+    {
+      channels_.NoteStray(prev_channel, prev_session);
+    }
     session_.Rotate();
-    const bool on_channel_rebuilt = try_current_channel_first && port_.Running() &&
-                                    port_.Channel() != kControlChannel &&
-                                    port_.Ping(session_.Session(), port_.kPingBudgetUs);
-    if (!on_channel_rebuilt && !channels_.Rendezvous())
+    if (!channels_.Rendezvous())
     {
       return false;
     }
@@ -1360,8 +1389,8 @@ class HostLink
       uart_probe_pending_ = false;
       return false;
     }
-    if (radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(plen)) ==
-        LibXR::ErrorCode::BUSY)
+    if (radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(plen)) !=
+        LibXR::ErrorCode::OK)
     {
       return false;
     }
@@ -1394,8 +1423,8 @@ class HostLink
     {
       return false;
     }
-    if (radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(pkt_len)) ==
-        LibXR::ErrorCode::BUSY)
+    if (radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(pkt_len)) !=
+        LibXR::ErrorCode::OK)
     {
       return false;
     }

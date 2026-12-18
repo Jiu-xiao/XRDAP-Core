@@ -265,6 +265,7 @@ class Reassembler
   {
     mask_ = 0;
     done_ = false;
+    last_fragment_new_ = false;
   }
 
   /// @brief 收下一片 / Take one fragment.
@@ -288,6 +289,9 @@ class Reassembler
   uint16_t Size() const { return total_; }
   /// 拼齐的消息序号 / Sequence of the completed message.
   uint8_t Sequence() const { return sequence_; }
+  /// 最近一次 Add(INCOMPLETE/COMPLETE) 是否首次写入了该分片 / Whether the last Add()
+  /// populated a previously unseen fragment.
+  bool LastFragmentNew() const { return last_fragment_new_; }
 
  private:
   uint8_t* buffer_;
@@ -297,6 +301,7 @@ class Reassembler
   uint8_t sequence_ = 0;
   uint8_t count_ = 0;
   bool done_ = false;  // 上一个消息刚拼齐 / the last message just completed
+  bool last_fragment_new_ = false;
 };
 
 }  // namespace XrDap::Radio
