@@ -959,7 +959,7 @@ TEST(radio_multi_peer_court_r4_fault_injection)
 
     LibXR::ErrorCode Tune(uint32_t frequency_hz)
     {
-      if (force_tune_fail)
+      if (force_tune_fail || (fail_tune_hz != 0U && frequency_hz == fail_tune_hz))
       {
         return LibXR::ErrorCode::FAILED;
       }
@@ -971,6 +971,7 @@ TEST(radio_multi_peer_court_r4_fault_injection)
     bool force_sending = false;
     bool inject_stray_rx = false;
     bool force_tune_fail = false;
+    uint32_t fail_tune_hz = 0U;
   };
 
   // Case 1 & 2 & 3: Host/Remote 真配对建链下的硬发送失败恢复 + PENDING_TX 卡死杂包不绕过
@@ -1630,5 +1631,57 @@ TEST(radio_multi_peer_court_r4_fault_injection)
     VirtualClock::Advance(1'500U);
     CHECK(host.PollPipeline(NowUs(), sub_noop, nullptr));
     CHECK_EQ(host.InFlight(), 0U);
+  }
+
+  // Case 9 (R6): ScanAll 末尾 TuneTo(back) 失败时明确失败并返回 TIMEOUT，不误在错误
+  // 信道继续切频或假装恢复；故障解除后下次建链重新扫频并同频至 140 成功。
+  {
+    Air air;
+    FaultRadio r_host(air);
+    FaultRadio r_rem(air);
+    FakeExec e_rem;
+    auto no_fwd = [](void*, Transport, const uint8_t*, uint16_t, uint8_t*, uint16_t,
+                     uint16_t&) -> bool { return false; };
+    e_rem.SetForwarder(no_fwd, nullptr);
+    Settings hs{}, rs{};
+    const uint8_t uid_h[kUidSize] = {7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    const uint8_t uid_r[kUidSize] = {8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+    hs.paired = 1U;
+    hs.link_id = LinkId(uid_h, uid_r);
+    std::memcpy(hs.peer_uid, uid_r, kUidSize);
+    rs.paired = 1U;
+    rs.link_id = hs.link_id;
+    std::memcpy(rs.peer_uid, uid_h, kUidSize);
+
+    RadioPort<FaultRadio> port_h(r_host);
+    RadioPort<FaultRadio> port_r(r_rem);
+    HostLink<FaultRadio, 4> host(port_h, hs);
+    RemoteLink<FaultRadio, FakeExec, 4> rem(port_r, e_rem, nullptr, nullptr);
+    port_h.Start(Rate::kHigh, PairIdentity(hs.link_id));
+    port_h.SetRunning(true);
+    port_r.Start(Rate::kHigh, PairIdentity(rs.link_id));
+    port_r.SetRunning(true);
+    r_host.noise = QuietAt(140);
+    r_host.on_poll = [&]() { rem.Serve(); };
+
+    const auto conn = Command(Byte(DapCmd::CONNECT), 2);
+    uint8_t resp[64]{};
+    uint16_t out = 0U;
+    r_host.fail_tune_hz = ChannelHz(kControlChannel);
+    CHECK(!host.Forward(conn.data(), static_cast<uint16_t>(conn.size()), resp,
+                        sizeof(resp), out, false));
+    CHECK(port_h.Channel() != kControlChannel);
+    CHECK_EQ(ChannelHz(port_h.Channel()), r_host.Frequency());
+    CHECK_EQ(port_r.Channel(), kControlChannel);
+    CHECK_EQ(e_rem.executed, 0U);
+
+    r_host.fail_tune_hz = 0U;
+    CHECK(host.Forward(conn.data(), static_cast<uint16_t>(conn.size()), resp,
+                       sizeof(resp), out, false));
+    CHECK_EQ(port_h.Channel(), 140U);
+    CHECK_EQ(port_r.Channel(), 140U);
+    CHECK_EQ(r_host.Frequency(), ChannelHz(140U));
+    CHECK_EQ(r_rem.Frequency(), ChannelHz(140U));
+    CHECK_EQ(e_rem.executed, 1U);
   }
 }

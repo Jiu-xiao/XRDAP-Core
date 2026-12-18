@@ -88,7 +88,10 @@ class ChannelPicker
     }
     if (LockedChannel() == kNoChannel && !channels_.Scanned())
     {
-      ScanAll();
+      if (!ScanAll())
+      {
+        return PingResult::TIMEOUT;
+      }
     }
     const uint8_t target = ChooseChannel();
     const bool sw_renew = renew_only && !find_legacy;
@@ -225,7 +228,7 @@ class ChannelPicker
     return true;
   }
 
-  void ScanAll()
+  bool ScanAll()
   {
     const uint8_t back = port_.Channel();
     channels_.ClearSamples();
@@ -241,7 +244,12 @@ class ChannelPicker
         }
       }
     }
-    (void)port_.TuneTo(back);
+    if (!port_.TuneTo(back))
+    {
+      channels_.ClearSamples();
+      return false;
+    }
+    return true;
   }
 
   // 该用的数据信道：锁定的，或扫描里最好的（按 link_id 分散平局起点）；都没有时为 F。
