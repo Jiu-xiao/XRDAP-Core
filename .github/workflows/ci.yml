@@ -22,7 +22,7 @@ jobs:
       # VendorPort/WakeStep/SetCommandHook 支持 / The libxr required: dev with
       # by-value OnControlData, UnbindEndpoints, JTAG/UART and
       # VendorPort/WakeStep/SetCommandHook.
-      LIBXR_COMMIT: 728acf4e6c39d16517ea93b30ab608d829d9303a
+      LIBXR_COMMIT: 0a159c31a264b7d01457959e8609e6cdc6a00cce
     steps:
       - uses: actions/checkout@v4
       - name: libxr
