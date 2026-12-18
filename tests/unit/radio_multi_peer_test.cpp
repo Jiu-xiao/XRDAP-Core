@@ -569,47 +569,41 @@ TEST(radio_multi_peer_pure_remote_fallback_and_symmetric_button)
   CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 2U);
   CHECK(!dut.Running());
 
-  // 对称 3s/6s 手势：在空槽 2 按到 3s 仅进 kReadyToPair（不开跑），6s 取消并给空槽反馈。
-  dut.OnButtonEvent(ButtonEventKind::kPress);
-  dut.OnButtonEvent(ButtonEventKind::kHold3s);
-  CHECK(dut.ReadStatusSnapshot().gesture_stage == ButtonGestureStage::kReadyToPair);
-  CHECK(!dut.PairingActive());
-  const uint32_t seq0 = dut.ReadStatusSnapshot().clear_feedback_seq;
-  dut.OnButtonEvent(ButtonEventKind::kHold6s);
-  CHECK(dut.ReadStatusSnapshot().gesture_stage == ButtonGestureStage::kConsumed6s);
-  CHECK_EQ(dut.ReadStatusSnapshot().clear_feedback_seq, seq0 + 1U);
-  CHECK(!dut.ReadStatusSnapshot().clear_feedback_cleared);
-  dut.OnButtonEvent(ButtonEventKind::kRelease, 6200U);
-  CHECK(!dut.PairingActive());
-
-  // 切到有效 Slot 1：若按住途中外部 CLI 切槽，旧手势作废不会误清。
+  // 按住途中外部 CLI 切槽：旧手势作废，满 3 s 不会误清或误配。
   std::vector<uint8_t> ans;
   CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 1U}, &ans), Status::kOk);
   dut.OnButtonEvent(ButtonEventKind::kPress);
   CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 0U}, &ans), Status::kOk);
-  dut.OnButtonEvent(ButtonEventKind::kHold6s);
-  dut.OnButtonEvent(ButtonEventKind::kRelease, 6200U);
+  dut.OnButtonEvent(ButtonEventKind::kHold3s);
+  dut.OnButtonEvent(ButtonEventKind::kRelease, 3200U);
+  (void)dut.Service();
   CHECK_EQ(dut.ReadStatusSnapshot().valid_mask, uint8_t(1U << 1));
+  CHECK(!dut.PairingActive());
 
-  // 在有效 Slot 1 按满 6s：清除 Slot 1 绑定且给出 cleared=true 反馈。
+  // 有效 Slot 1 长按满 3 s：立即清除 Slot 1 并给出 cleared=true 反馈，松手不再配对。
   CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 1U}, &ans), Status::kOk);
   const uint32_t seq1 = dut.ReadStatusSnapshot().clear_feedback_seq;
   dut.OnButtonEvent(ButtonEventKind::kPress);
+  CHECK(dut.ReadStatusSnapshot().gesture_stage == ButtonGestureStage::kPressed);
+  CHECK(dut.ReadStatusSnapshot().gesture_slot_valid);
   dut.OnButtonEvent(ButtonEventKind::kHold3s);
-  CHECK(dut.ReadStatusSnapshot().gesture_stage == ButtonGestureStage::kReadyToPair);
-  dut.OnButtonEvent(ButtonEventKind::kHold6s);
+  CHECK(dut.ReadStatusSnapshot().gesture_stage == ButtonGestureStage::kConsumed6s);
   CHECK_EQ(dut.ReadStatusSnapshot().clear_feedback_seq, seq1 + 1U);
   CHECK(dut.ReadStatusSnapshot().clear_feedback_cleared);
   CHECK_EQ(dut.ReadStatusSnapshot().valid_mask, 0U);
-  dut.OnButtonEvent(ButtonEventKind::kRelease, 6200U);
-  CHECK(!dut.PairingActive());
-
-  // 在有效槽或空槽 3s..6s 松手均对称进入配对（这里用空槽 0 与另一个未配对板配对）。
-  CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 0U}, &ans), Status::kOk);
-  dut.OnButtonEvent(ButtonEventKind::kPress);
-  dut.OnButtonEvent(ButtonEventKind::kHold3s);
   dut.OnButtonEvent(ButtonEventKind::kRelease, 3500U);
   (void)dut.Service();
+  CHECK(!dut.PairingActive());
+
+  // 空槽 0 长按满 3 s：立即进入配对，松手不重复或取消。
+  CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 0U}, &ans), Status::kOk);
+  dut.OnButtonEvent(ButtonEventKind::kPress);
+  CHECK(dut.ReadStatusSnapshot().gesture_stage == ButtonGestureStage::kPressed);
+  CHECK(!dut.ReadStatusSnapshot().gesture_slot_valid);
+  dut.OnButtonEvent(ButtonEventKind::kHold3s);
+  (void)dut.Service();
+  CHECK(dut.PairingActive());
+  dut.OnButtonEvent(ButtonEventKind::kRelease, 3500U);
   CHECK(dut.PairingActive());
 }
 
@@ -868,15 +862,17 @@ TEST(radio_multi_peer_court_r2_boundary_fixes)
     CHECK_EQ(snap.active_slot, 2U);
     CHECK(snap.effective_valid);
 
-    // 临界松手时间防护：3000 ms (kPressed stage) 不切槽；6000 ms (kReadyToPair stage)
-    // 不配对。
+    // 临界松手时间防护：1500 ms 及 2999 ms（未触发 kHold3s）均不切槽、不配对、不清槽。
     dut.SetUsbHostAttached(true);
     dut.OnButtonEvent(ButtonEventKind::kPress);
-    dut.OnButtonEvent(ButtonEventKind::kRelease, 3000U);
+    dut.OnButtonEvent(ButtonEventKind::kRelease, 1500U);
     CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 2U);
+    CHECK_EQ(dut.ReadStatusSnapshot().valid_mask, uint8_t(1U << 1));
     dut.OnButtonEvent(ButtonEventKind::kPress);
-    dut.OnButtonEvent(ButtonEventKind::kHold3s);
-    dut.OnButtonEvent(ButtonEventKind::kRelease, 6000U);
+    dut.OnButtonEvent(ButtonEventKind::kRelease, 2999U);
+    (void)dut.Service();
+    CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 2U);
+    CHECK_EQ(dut.ReadStatusSnapshot().valid_mask, uint8_t(1U << 1));
     CHECK(!dut.PairingActive());
 
     // cap < 2 对 0x14/0x20 零副作用（out=0 且不写 NVS）；pair_requested_ 时第二条 0x20 返

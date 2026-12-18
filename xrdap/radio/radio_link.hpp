@@ -435,51 +435,35 @@ class RadioLink
             CancelActiveGesture();
             break;
           }
-          mp_.gesture_stage = ButtonGestureStage::kReadyToPair;
+          const uint8_t slot = mp_.gesture_slot;
+          const bool was_valid = mp_.gesture_slot_valid;
+          const bool pure_remote = mp_.gesture_pure_remote;
+          mp_.gesture_active = false;
+          mp_.gesture_stage = ButtonGestureStage::kConsumed6s;
+          if (was_valid)
+          {
+            const bool cleared = ClearSlotInternal(slot, /*from_control_forward=*/false);
+            mp_.gesture_active = false;
+            mp_.gesture_stage = ButtonGestureStage::kConsumed6s;
+            mp_.clear_feedback_cleared = cleared;
+            ++mp_.clear_feedback_seq;
+          }
+          else
+          {
+            RequestPairingForSlot(pure_remote ? 0U : slot);
+          }
           break;
         }
         case ButtonEventKind::kHold6s:
-        {
-          if (!GestureStillValid() ||
-              mp_.gesture_stage == ButtonGestureStage::kConsumed6s)
-          {
-            CancelActiveGesture();
-            break;
-          }
-          const uint8_t slot = mp_.gesture_slot;
-          const bool was_valid = mp_.gesture_slot_valid;
-          mp_.gesture_active = false;
-          mp_.gesture_stage = ButtonGestureStage::kConsumed6s;
-          bool cleared = false;
-          if (was_valid)
-          {
-            cleared = ClearSlotInternal(slot, /*from_control_forward=*/false);
-            mp_.gesture_active = false;
-            mp_.gesture_stage = ButtonGestureStage::kConsumed6s;
-          }
-          mp_.clear_feedback_cleared = cleared;
-          ++mp_.clear_feedback_seq;
           break;
-        }
         case ButtonEventKind::kRelease:
         {
           const ButtonGestureStage stage = mp_.gesture_stage;
           const bool pure_remote = mp_.gesture_pure_remote;
-          const uint8_t slot = mp_.gesture_slot;
-          const bool slot_valid = mp_.gesture_slot_valid;
           const bool still_valid = GestureStillValid();
           CancelActiveGesture();
-          if (!still_valid || stage == ButtonGestureStage::kConsumed6s ||
-              stage == ButtonGestureStage::kIdle)
-          {
-            break;
-          }
-          if (stage == ButtonGestureStage::kReadyToPair && held_ms < 6000U)
-          {
-            RequestPairingForSlot(pure_remote ? (slot_valid ? slot : 0U) : slot);
-          }
-          else if (stage == ButtonGestureStage::kPressed && !pure_remote &&
-                   held_ms >= 50U && held_ms < 1500U)
+          if (still_valid && stage == ButtonGestureStage::kPressed && !pure_remote &&
+              held_ms >= 50U && held_ms < 1500U)
           {
             CycleSlot();
           }
