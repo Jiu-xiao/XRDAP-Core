@@ -108,10 +108,11 @@ class ChannelTable
   ///        out would look freshly banned again.
   void Ban(uint8_t index, uint64_t now_us);
   /// 这个点在黑名单里 / Whether the point is banned.
-  bool Banned(uint8_t index, uint64_t now_us) const;
+  bool Banned(uint8_t index, uint64_t now_us, uint8_t ban_span = kBanSpan) const;
   /// @brief 测过、没拉黑的最好的点；没有时为 kNoChannel / The best measured point that is
   ///        not banned; kNoChannel when there is none.
-  uint8_t Best(uint64_t now_us) const;
+  uint8_t Best(uint64_t now_us, uint8_t ban_span = kBanSpan,
+               uint8_t start_index = 0U) const;
 
  private:
   struct BanEntry

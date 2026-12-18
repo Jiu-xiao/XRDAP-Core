@@ -116,4 +116,30 @@ struct RadioMaxPayload<RadioT, std::void_t<decltype(RadioT::kMaxPayload)>>
                                         : static_cast<uint16_t>(256U);
 };
 
+/// 信道扫描与拉黑的默认参数（兼容 SX1281）；宽带射频（如 ESP Wi-Fi）可在驱动类型上定义
+/// `struct ChannelProfile` 覆盖这些常量 / Default channel scan and ban profile (for
+/// SX1281); wideband radios such as ESP Wi-Fi may define `ChannelProfile` on `RadioT` to
+/// override these constants.
+struct DefaultChannelProfile
+{
+  static constexpr uint8_t kScanFirst = 0U;
+  static constexpr uint8_t kScanLast = 158U;
+  static constexpr uint8_t kScanStep = 2U;
+  static constexpr uint8_t kScanPasses = 4U;
+  static constexpr uint32_t kSettleUs = 300U;
+  static constexpr uint32_t kDwellUs = 1'500U;
+  static constexpr uint8_t kBanSpan = 4U;
+};
+
+template <typename RadioT, typename = void>
+struct RadioChannelProfile : DefaultChannelProfile
+{
+};
+
+template <typename RadioT>
+struct RadioChannelProfile<RadioT, std::void_t<typename RadioT::ChannelProfile>>
+    : RadioT::ChannelProfile
+{
+};
+
 }  // namespace XrDap::Radio

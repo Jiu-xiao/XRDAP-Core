@@ -25,6 +25,7 @@
 #include "xrdap/radio/radio_port.hpp"
 #include "xrdap/radio/session.hpp"
 #include "xrdap/radio/settings.hpp"
+#include "xrdap/radio/transceiver.hpp"
 
 namespace XrDap::Radio
 {
@@ -33,6 +34,12 @@ namespace XrDap::Radio
 template <typename RadioT>
 class ChannelPicker
 {
+  using Profile = RadioChannelProfile<RadioT>;
+  static_assert(Profile::kScanStep > 0U && Profile::kScanFirst <= Profile::kScanLast &&
+                    Profile::kScanLast < kChannels && Profile::kScanPasses > 0U &&
+                    Profile::kBanSpan > 0U,
+                "invalid RadioChannelProfile");
+
  public:
   /// @param settings 探针的设置（锁定的信道）/ The probe's settings (the locked channel).
   /// @param session 主机的会话 / The host's session.
@@ -191,30 +198,26 @@ class ChannelPicker
   // may have moved and only the ACK was lost).
   static constexpr uint32_t kSwitchUs = 100'000;
   static constexpr uint32_t kSwitchProbe = 4;
-  // 扫描：每 2 个索引（1 MHz）测一个点，每点先等 kSettleUs 再读 kDwellUs；扫 kScanPasses
-  // 遍，每个点留最差的一遍，共约 0.6 s。首次扫描在 DAP_Connect 里，要短于工具的 USB 超时
-  // （OpenOCD 1 s）。
-  // Scan: one point every 2 indices (1 MHz), each read for kDwellUs after kSettleUs;
-  // kScanPasses passes, keeping the worst pass of each point, about 0.6 s in all. The
-  // first scan runs inside DAP_Connect and must stay below the tools' USB timeout
-  // (OpenOCD: 1 s).
-  static constexpr uint32_t kSettleUs = 300;
-  static constexpr uint32_t kDwellUs = 1'500;
-  static constexpr uint8_t kScanStep = 2;
-  static constexpr uint8_t kScanPasses = 4;
+  // 扫描按 RadioChannelProfile<RadioT>（Profile）进行：每点先等 Profile::kSettleUs 再读
+  // Profile::kDwellUs，共扫 Profile::kScanPasses 遍，每个点留最差的一遍。首次扫描在
+  // DAP_Connect 里，总耗时需短于工具的 USB 超时（OpenOCD 1 s）。
+  // Scan uses RadioChannelProfile<RadioT> (`Profile`): each point is read for
+  // Profile::kDwellUs after Profile::kSettleUs over Profile::kScanPasses passes, keeping
+  // the worst pass of each point. The first scan runs inside DAP_Connect and must stay
+  // below the tools' USB timeout (OpenOCD: 1 s).
 
   // 测一个点；调用方之后回到原信道。 / Measure one point; the caller returns to its
   // channel afterwards.
   ChannelSample Measure(uint8_t channel)
   {
     port_.TuneTo(channel);
-    LibXR::Timebase::DelayMicroseconds(kSettleUs);
+    LibXR::Timebase::DelayMicroseconds(Profile::kSettleUs);
     RssiMeter meter;
     const uint32_t begin = NowUs();
     do
     {
       meter.Add(port_.Radio().RssiInstant());
-    } while (NowUs() - begin < kDwellUs);
+    } while (NowUs() - begin < Profile::kDwellUs);
     return meter.Result();
   }
 
@@ -222,19 +225,22 @@ class ChannelPicker
   {
     const uint8_t back = port_.Channel();
     channels_.ClearSamples();
-    for (uint8_t pass = 0; pass < kScanPasses; ++pass)
+    for (uint8_t pass = 0; pass < Profile::kScanPasses; ++pass)
     {
-      for (uint8_t channel = 0; channel < kChannels; channel += kScanStep)
+      for (uint16_t channel = Profile::kScanFirst;
+           channel <= Profile::kScanLast && channel < kChannels;
+           channel = static_cast<uint16_t>(channel + Profile::kScanStep))
       {
-        channels_.Merge(channel, Measure(channel));
+        channels_.Merge(static_cast<uint8_t>(channel),
+                        Measure(static_cast<uint8_t>(channel)));
       }
     }
     port_.TuneTo(back);
   }
 
-  // 该用的数据信道：锁定的，或扫描里最好的；都没有时为 F。
-  // The data channel to use: the locked one or the best of the scan; F when there is
-  // none.
+  // 该用的数据信道：锁定的，或扫描里最好的（按 link_id 分散平局起点）；都没有时为 F。
+  // The data channel to use: the locked one or the best of the scan (tie-broken from a
+  // link_id-dependent start index); F when there is none.
   uint8_t ChooseChannel()
   {
     const uint8_t locked = LockedChannel();
@@ -242,7 +248,15 @@ class ChannelPicker
     {
       return locked;
     }
-    const uint8_t best = channels_.Best(NowUs64());
+    static constexpr uint8_t kScanPoints = static_cast<uint8_t>(
+        ((Profile::kScanLast - Profile::kScanFirst) / Profile::kScanStep) + 1U);
+    const uint32_t id = settings_.link_id;
+    const uint8_t start =
+        (id == 0U) ? Profile::kScanFirst
+                   : static_cast<uint8_t>(Profile::kScanFirst +
+                                          ((((id * 2654435761U) >> 24) % kScanPoints) *
+                                           Profile::kScanStep));
+    const uint8_t best = channels_.Best(NowUs64(), Profile::kBanSpan, start);
     return best != kNoChannel ? best : kControlChannel;
   }
 

@@ -324,3 +324,195 @@ TEST(radio_ping_wait_differs)
   }
   CHECK(changed);
 }
+
+// 宽带射频的 ban_span（如 Wi-Fi 20 MHz 的 ban_span=25）会把同信道与强重叠邻信道一起屏蔽，
+// 且空闲的 kNoChannel 槽位不会在宽 ban_span 下误触发屏蔽 / Wide ban_span (e.g. 25 for 20
+// MHz Wi-Fi) masks overlapping neighbors together, and unused kNoChannel ban slots never
+// match.
+TEST(radio_channel_table_wide_ban_span)
+{
+  ChannelTable table;
+  for (uint8_t ch = 20; ch <= 140; ch = static_cast<uint8_t>(ch + 10U))
+  {
+    table.Record(ch, {0U, -95});
+  }
+  const uint64_t t0 = 1'000'000ULL;
+  // Idle BanEntry slots hold kNoChannel (0xFF); wide ban_span must not match 140.
+  CHECK(!table.Banned(140U, t0, 25U));
+
+  table.Ban(20U, t0);
+  CHECK(table.Banned(20U, t0, 25U));
+  CHECK(table.Banned(30U, t0, 25U));
+  CHECK(table.Banned(40U, t0, 25U));
+  CHECK(!table.Banned(50U, t0, 25U));
+
+  table.Ban(70U, t0);
+  // Previous ban at 20 still holds for 40 (|40 - 20| = 20 < 25).
+  CHECK(table.Banned(40U, t0, 25U));
+  CHECK(table.Banned(50U, t0, 25U));
+  CHECK(table.Banned(70U, t0, 25U));
+  CHECK(table.Banned(90U, t0, 25U));
+  CHECK(!table.Banned(100U, t0, 25U));
+
+  ChannelTable solo;
+  solo.Ban(70U, t0);
+  CHECK(!solo.Banned(40U, t0, 25U));
+  CHECK(solo.Banned(50U, t0, 25U));
+  CHECK(solo.Banned(90U, t0, 25U));
+  CHECK(!solo.Banned(100U, t0, 25U));
+}
+
+// 全部信道一样安静时，start_index 从不同起点分散选点；有唯一最安静点时仍稳选该点 /
+// When all measured points tie, Best() starts from start_index to spread pairs; a
+// strictly quieter point always wins regardless of start_index.
+TEST(radio_channel_table_best_start_index)
+{
+  ChannelTable table;
+  for (uint8_t ch = 20; ch <= 140; ch = static_cast<uint8_t>(ch + 10U))
+  {
+    table.Record(ch, {0U, -95});
+  }
+  CHECK_EQ(table.Best(1'000ULL, 25U, 20U), 20U);
+  CHECK_EQ(table.Best(1'000ULL, 25U, 70U), 70U);
+  CHECK_EQ(table.Best(1'000ULL, 25U, 140U), 140U);
+
+  table.Record(110U, {0U, -98});
+  CHECK_EQ(table.Best(1'000ULL, 25U, 20U), 110U);
+  CHECK_EQ(table.Best(1'000ULL, 25U, 70U), 110U);
+}
+
+// 带 ChannelProfile 的收发器只扫描自身频点网格、按自身 ban_span 跳过重叠邻信道，并按
+// link_id 在平局时分散起步信道 / A transceiver defining ChannelProfile scans only its
+// own grid, avoids neighbors within its ban_span on failure, and spreads tied sessions by
+// link_id.
+namespace
+{
+struct WifiFakeRadio final : FakeRadio
+{
+  using FakeRadio::FakeRadio;
+  struct ChannelProfile
+  {
+    static constexpr uint8_t kScanFirst = 20U;
+    static constexpr uint8_t kScanLast = 140U;
+    static constexpr uint8_t kScanStep = 10U;
+    static constexpr uint8_t kScanPasses = 4U;
+    static constexpr uint32_t kSettleUs = 300U;
+    static constexpr uint32_t kDwellUs = 6'000U;
+    static constexpr uint8_t kBanSpan = 25U;
+  };
+};
+}  // namespace
+
+TEST(radio_link_custom_wifi_channel_profile)
+{
+  auto hz_to_idx = [](uint32_t hz) -> uint8_t
+  { return static_cast<uint8_t>((hz - 2'402'000'000U) / 500'000U); };
+
+  // 1. Verify scan grid (only 20,30,...,140, < 1 s) and wide ban_span (>= 25 away)
+  {
+    Air air;
+    WifiFakeRadio radio_a(air);
+    WifiFakeRadio radio_b(air);
+    FakeExec exec_a;
+    FakeExec exec_b;
+    FakeStore store_a;
+    FakeStore store_b;
+    const uint8_t uid_a[kUidSize] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const uint8_t uid_b[kUidSize] = {9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
+    RadioLink<WifiFakeRadio, FakeExec> a(radio_a, exec_a, store_a, uid_a);
+    RadioLink<WifiFakeRadio, FakeExec> b(radio_b, exec_b, store_b, uid_b);
+    radio_a.on_poll = [&b] { (void)b.Service(); };
+    VirtualClock::StartBeforeWrap(VirtualClock::kLeadUs);
+
+    Settings s;
+    s.paired = 1;
+    s.link_id = LinkId(uid_a, uid_b);
+    s.rate = Rate::kHigh;
+    a.Begin(s, false);
+    b.Begin(s, false);
+
+    bool scanned[kChannels] = {};
+    radio_a.noise = [&](uint32_t hz) -> int16_t
+    {
+      const uint8_t idx = hz_to_idx(hz);
+      scanned[idx] = true;
+      if (idx == 20U)
+      {
+        return -200;
+      }
+      if (idx == 30U || idx == 40U)
+      {
+        return -195;
+      }
+      if (idx == 50U)
+      {
+        return -190;
+      }
+      return -150;
+    };
+
+    const uint32_t t0 = NowUs();
+    const auto connect = Command(Byte(DapCmd::CONNECT), 2);
+    CHECK(exec_a.Usb(connect) == Expected(connect));
+    CHECK(NowUs() - t0 < 1'000'000U);
+    CHECK(radio_a.Frequency() == ChannelHz(20U));
+    CHECK(radio_b.Frequency() == ChannelHz(20U));
+
+    for (uint8_t idx = 0; idx < kChannels; ++idx)
+    {
+      const bool expect_grid = (idx >= 20U && idx <= 140U && ((idx - 20U) % 10U) == 0U);
+      CHECK_EQ(scanned[idx], expect_grid);
+    }
+
+    // Drop data commands on Ch 1 (20) so host triggers Reselect() while control kChannel
+    // still reaches the peer; with ban_span=25, neighbors 30 & 40 are skipped -> 50.
+    air.lose = [](const Flight& f)
+    { return f.params.frequency_hz == ChannelHz(20U) && f.data[0] == kCommand; };
+    const auto xfer = Command(Byte(DapCmd::TRANSFER), 64);
+    bool ok = false;
+    for (int attempt = 0; attempt < 10 && !ok; ++attempt)
+    {
+      ok = exec_a.Usb(xfer) == Expected(xfer);
+    }
+    CHECK(ok);
+    const uint8_t next_idx = hz_to_idx(radio_a.Frequency());
+    CHECK_EQ(next_idx, 50U);
+    CHECK(radio_a.Frequency() == radio_b.Frequency());
+  }
+
+  // 2. Verify link_id spreads tied clean channels across different Wi-Fi center points.
+  std::vector<uint8_t> chosen;
+  for (uint8_t seed = 1; seed <= 8; ++seed)
+  {
+    Air air;
+    WifiFakeRadio radio_a(air);
+    WifiFakeRadio radio_b(air);
+    FakeExec exec_a;
+    FakeExec exec_b;
+    FakeStore store_a;
+    FakeStore store_b;
+    const uint8_t uid_a[kUidSize] = {seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const uint8_t uid_b[kUidSize] = {9, seed, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
+    RadioLink<WifiFakeRadio, FakeExec> a(radio_a, exec_a, store_a, uid_a);
+    RadioLink<WifiFakeRadio, FakeExec> b(radio_b, exec_b, store_b, uid_b);
+    radio_a.on_poll = [&b] { (void)b.Service(); };
+    VirtualClock::StartBeforeWrap(VirtualClock::kLeadUs);
+
+    Settings s;
+    s.paired = 1;
+    s.link_id = LinkId(uid_a, uid_b);
+    s.rate = Rate::kHigh;
+    a.Begin(s, false);
+    b.Begin(s, false);
+
+    const auto connect = Command(Byte(DapCmd::CONNECT), 2);
+    CHECK(exec_a.Usb(connect) == Expected(connect));
+    const uint8_t idx = hz_to_idx(radio_a.Frequency());
+    CHECK(idx >= 20U && idx <= 140U && ((idx - 20U) % 10U) == 0U);
+    if (std::find(chosen.begin(), chosen.end(), idx) == chosen.end())
+    {
+      chosen.push_back(idx);
+    }
+  }
+  CHECK(chosen.size() >= 4U);
+}
