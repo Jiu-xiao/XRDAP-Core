@@ -207,17 +207,32 @@ class RemoteLink
     (void)PumpAnswer();
   }
 
-  /// 重启或停用射频前，先发完还在路上的应答 / Before the radio restarts or stops, an
-  /// answer still on its way is finished.
+  /// 重启或停用射频前，先发完还在路上的应答（带单调超时上限以防卡死）/ Before the
+  /// radio restarts or stops, finish pending answers (bounded by kTransmitBusyTimeoutUs).
   void FinishAnswer()
   {
     if (!port_.Running() && !port_.Pairing())
     {
       return;
     }
+    if (!PumpAnswer() && tx_q_count_ == 0U && !port_.Radio().Sending())
+    {
+      return;
+    }
+    const uint32_t deadline = NowUs() + RadioPort<RadioT>::kTransmitBusyTimeoutUs;
     while (PumpAnswer() || tx_q_count_ > 0U || port_.Radio().Sending())
     {
       port_.Radio().Poll();
+      if (static_cast<int32_t>(NowUs() - deadline) >= 0)
+      {
+        answering_ = false;
+        answer_packet_ = 0U;
+        answer_index_ = answer_count_;
+        tx_q_head_ = 0U;
+        tx_q_count_ = 0U;
+        done_pending_ = false;
+        break;
+      }
     }
   }
 
@@ -507,11 +522,17 @@ class RemoteLink
           answer_packet_ = BuildFragment(kAnswer, slot.seq, slot.data, slot.size,
                                          port_.Fragment(), answer_index_, port_.Tx());
         }
-        if (radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(
-                                       answer_packet_)) != LibXR::ErrorCode::BUSY)
+        const auto tx_err = radio.Send(
+            port_.Tx(), static_cast<decltype(radio.MaxPayload())>(answer_packet_));
+        if (tx_err == LibXR::ErrorCode::OK)
         {
           answer_packet_ = 0;
           ++answer_index_;
+        }
+        else if (tx_err != LibXR::ErrorCode::BUSY)
+        {
+          answer_packet_ = 0;
+          answer_index_ = answer_count_;
         }
         return true;
       }

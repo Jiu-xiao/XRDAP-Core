@@ -783,8 +783,9 @@ class HostLink
         const uint16_t pkt_len =
             BuildFragment(kCommand, slot.seq, slot.req, slot.req_len, port_.Fragment(),
                           slot.tx_frag, port_.Tx());
-        if (radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(pkt_len)) !=
-            LibXR::ErrorCode::BUSY)
+        const auto tx_err =
+            radio.Send(port_.Tx(), static_cast<decltype(radio.MaxPayload())>(pkt_len));
+        if (tx_err == LibXR::ErrorCode::OK)
         {
           ++slot.tx_frag;
           progressed = true;
@@ -798,6 +799,17 @@ class HostLink
               slot.wait_us = kPipeBaseWaitUs + slot.execution_us;
             }
           }
+        }
+        else if (tx_err != LibXR::ErrorCode::BUSY)
+        {
+          if (slot.sends > 1U)
+          {
+            stats_.retries += slot.sends - 1U;
+          }
+          ++stats_.failures;
+          slot.resp_len = Fail(slot.req, slot.resp, sizeof(slot.resp));
+          slot.state = PipeSlot::State::DONE;
+          progressed = true;
         }
         break;
       }
@@ -816,27 +828,56 @@ class HostLink
     }
     else
     {
-      uint32_t stall_start_us = NowUs();
+      uint32_t max_exec_us = 0U;
+      for (uint8_t off = 0U; off < pipe_count_; ++off)
+      {
+        const PipeSlot& s = slots_[(pipe_head_ + off) % WindowSize];
+        if (s.execution_us > max_exec_us)
+        {
+          max_exec_us = s.execution_us;
+        }
+      }
+      const uint32_t drain_begin_us = NowUs();
+      const uint32_t overall_limit_us =
+          kBudgetUs + max_exec_us + RadioPort<RadioT>::kTransmitBusyTimeoutUs;
+      uint32_t stall_start_us = drain_begin_us;
       while (pipe_count_ > 0U)
       {
         const uint32_t now = NowUs();
         if (PollPipeline(now, submit_fn, ctx))
         {
           stall_start_us = now;
+          continue;
         }
-        else if (slots_[pipe_head_].state == PipeSlot::State::DONE &&
-                 now - stall_start_us >= 100'000U)
+        const typename PipeSlot::State head_state = slots_[pipe_head_].state;
+        const bool head_stalled =
+            (head_state == PipeSlot::State::DONE ||
+             head_state == PipeSlot::State::PENDING_TX) &&
+            (now - stall_start_us >= RadioPort<RadioT>::kTransmitBusyTimeoutUs);
+        const bool overall_stalled = (now - drain_begin_us >= overall_limit_us);
+        if (head_stalled || overall_stalled)
         {
-          while (pipe_count_ > 0U && slots_[pipe_head_].state == PipeSlot::State::DONE)
+          for (uint8_t off = 0U; off < pipe_count_; ++off)
           {
-            slots_[pipe_head_].state = PipeSlot::State::FREE;
-            pipe_head_ = static_cast<uint8_t>((pipe_head_ + 1U) % WindowSize);
-            --pipe_count_;
+            PipeSlot& s = slots_[(pipe_head_ + off) % WindowSize];
+            if (s.state != PipeSlot::State::DONE)
+            {
+              ++stats_.failures;
+              s.resp_len = Fail(s.req, s.resp, sizeof(s.resp));
+            }
+            if (submit_fn != nullptr)
+            {
+              (void)submit_fn(ctx, s.epoch, s.resp, s.resp_len);
+            }
+            s.state = PipeSlot::State::FREE;
           }
+          pipe_head_ = 0U;
+          pipe_tail_ = 0U;
+          pipe_count_ = 0U;
           break;
         }
       }
-      port_.FinishSending();
+      (void)port_.FinishSending();
     }
   }
 

@@ -808,5 +808,93 @@ TEST(radio_multi_peer_court_r2_boundary_fixes)
     flaky.advance_on_poll = true;
     RadioPort<FlakyRadio> fport(flaky);
     CHECK(!fport.FinishSending());
+
+    // RemoteLink::FinishAnswer 与 HostLink::DrainPipeline 在 always_sending/submit_false
+    // 下有界退出（不死循环）。
+    fport.SetRunning(true);
+    RemoteLink<FlakyRadio, FakeExec> rem_stuck(fport, exec, nullptr, nullptr);
+    rem_stuck.FinishAnswer();
+    Settings hs{};
+    HostLink<FlakyRadio, 4> host_stuck(fport, hs);
+    const auto req = Command(Byte(DapCmd::INFO), 1);
+    auto sub_false = [](void*, uint32_t, const uint8_t*, uint16_t) -> bool
+    {
+      VirtualClock::Advance(25'000U);
+      return false;
+    };
+    CHECK(host_stuck.EnqueueAsync(req.data(), static_cast<uint16_t>(req.size()), 1U,
+                                  sub_false, nullptr));
+    CHECK_EQ(host_stuck.InFlight(), 1U);
+    host_stuck.DrainPipeline(sub_false, nullptr);
+    CHECK_EQ(host_stuck.InFlight(), 0U);
+  }
+
+  // 3. R3->R4：0x22 同槽 dirty 保持纯远端回退身份、pair_requested_ 拦第二条 0x20、cap<2、
+  //    TryReadStatusSnapshot、以及临界松手阈值防护。
+  {
+    Air air;
+    RssiFakeRadio r_dut(air);
+    FakeExec e_dut;
+    MemPeerStore store;
+    const uint8_t uid_dut[kUidSize] = {0x10, 0x16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0};
+    const uint8_t uid_p1[kUidSize] = {0x20, 0x26, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1};
+
+    PeerTableData table{};
+    table.active_slot = 1U;
+    table.slots[1].valid = 1U;
+    table.slots[1].link_id = LinkId(uid_dut, uid_p1);
+    std::memcpy(table.slots[1].peer_uid, uid_p1, kUidSize);
+
+    MultiLink dut(r_dut, e_dut, store, uid_dut);
+    Settings s{};
+    dut.BeginWithPeers(s, table, store, false);
+
+    // CycleSlot 使 peers_save_dirty=true 且停在空槽 2，然后进纯远端回退到槽 1。
+    dut.CycleSlot();  // 1 -> 2
+    CHECK(dut.PendingPeerSave());
+    dut.SetUsbHostAttached(false);
+    std::vector<uint8_t> ans;
+    // 0x22 0x02 同槽保存：0x13 必须继续报告回退槽 1 已配对，持久 store 保持槽 2 未配对。
+    CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 2U}, &ans), Status::kOk);
+    CHECK(!dut.PendingPeerSave());
+    CHECK_EQ(store.settings.paired, 0U);
+    CHECK_EQ(MultiControl(dut, {Op::kSettings}, &ans), Status::kOk);
+    SettingsAnswer sa{};
+    std::memcpy(&sa, ans.data(), sizeof(sa));
+    CHECK_EQ(sa.paired, 1U);
+
+    MultiLink::StatusSnapshot snap{};
+    CHECK(dut.TryReadStatusSnapshot(snap));
+    CHECK_EQ(snap.active_slot, 2U);
+    CHECK(snap.effective_valid);
+
+    // 临界松手时间防护：3000 ms (kPressed stage) 不切槽；6000 ms (kReadyToPair stage)
+    // 不配对。
+    dut.SetUsbHostAttached(true);
+    dut.OnButtonEvent(ButtonEventKind::kPress);
+    dut.OnButtonEvent(ButtonEventKind::kRelease, 3000U);
+    CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 2U);
+    dut.OnButtonEvent(ButtonEventKind::kPress);
+    dut.OnButtonEvent(ButtonEventKind::kHold3s);
+    dut.OnButtonEvent(ButtonEventKind::kRelease, 6000U);
+    CHECK(!dut.PairingActive());
+
+    // cap < 2 对 0x14/0x20 零副作用（out=0 且不写 NVS）；pair_requested_ 时第二条 0x20 返
+    // kBusy。
+    uint8_t one_byte[1]{};
+    uint16_t one_out = 99U;
+    const uint32_t saves0 = store.peer_saves;
+    const uint8_t role_req[2] = {Op::kSetRole, static_cast<uint8_t>(RoleSetting::HOST)};
+    CHECK(dut.HandleControl(role_req, sizeof(role_req), one_byte, 1U, one_out));
+    CHECK_EQ(one_out, 0U);
+    const uint8_t pair_req[2] = {Op::kPair, 5U};
+    CHECK(dut.HandleControl(pair_req, sizeof(pair_req), one_byte, 1U, one_out));
+    CHECK_EQ(one_out, 0U);
+    CHECK_EQ(store.peer_saves, saves0);
+    CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 2U);
+
+    CHECK_EQ(MultiControl(dut, {Op::kPair, 3U}, &ans), Status::kOk);
+    CHECK_EQ(MultiControl(dut, {Op::kPair, 5U}, &ans), Status::kBusy);
+    CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 3U);
   }
 }

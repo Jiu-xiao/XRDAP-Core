@@ -466,18 +466,29 @@ class RadioLink
           {
             break;
           }
-          if (stage == ButtonGestureStage::kReadyToPair)
+          if (stage == ButtonGestureStage::kReadyToPair && held_ms < 6000U)
           {
             RequestPairingForSlot(pure_remote ? (slot_valid ? slot : 0U) : slot);
           }
           else if (stage == ButtonGestureStage::kPressed && !pure_remote &&
-                   held_ms >= 50U)
+                   held_ms >= 50U && held_ms < 1500U)
           {
             CycleSlot();
           }
           break;
         }
       }
+      PublishSnapshot();
+    }
+  }
+
+  /// @brief 队列溢出等异常恢复时撤销尚未完成的本地物理手势 / Cancel any active button
+  ///        gesture (used when the cross-core queue overflows).
+  void CancelButtonGesture()
+  {
+    if constexpr (PeerSlots > 1U)
+    {
+      CancelActiveGesture();
       PublishSnapshot();
     }
   }
@@ -503,44 +514,58 @@ class RadioLink
     return false;
   }
 
-  StatusSnapshot ReadStatusSnapshot() const
+  /// @brief 尝试无锁原子读取同代快照；仅当 3 个状态字同代一致时写入 `out` 并返回 true /
+  ///        Try reading a consistent same-generation snapshot; updates `out` and returns
+  ///        true only on clean seqlock match.
+  bool TryReadStatusSnapshot(StatusSnapshot& out) const
   {
-    uint32_t w0 = 0U;
-    uint32_t w1 = 0U;
-    uint32_t w2 = 0U;
-    for (int attempt = 0; attempt < 8; ++attempt)
+    for (int attempt = 0; attempt < 32; ++attempt)
     {
       const uint32_t s1 = snap_seq_.load(std::memory_order_acquire);
       if ((s1 & 1U) != 0U)
       {
         continue;
       }
-      w0 = snap_w0_.load(std::memory_order_relaxed);
-      w1 = snap_w1_.load(std::memory_order_relaxed);
-      w2 = snap_w2_.load(std::memory_order_relaxed);
+      const uint32_t w0 = snap_w0_.load(std::memory_order_relaxed);
+      const uint32_t w1 = snap_w1_.load(std::memory_order_relaxed);
+      const uint32_t w2 = snap_w2_.load(std::memory_order_relaxed);
       std::atomic_thread_fence(std::memory_order_seq_cst);
       const uint32_t s2 = snap_seq_.load(std::memory_order_relaxed);
       if (s1 == s2)
       {
-        break;
+        StatusSnapshot s{};
+        s.active_slot = static_cast<uint8_t>(w0 & 0x07U);
+        s.valid_mask = static_cast<uint8_t>((w0 >> 3) & 0xFFU);
+        s.online_mask = static_cast<uint8_t>((w0 >> 11) & 0xFFU);
+        s.host_wireless_active = ((w0 >> 19) & 0x01U) != 0U;
+        s.role = static_cast<Role>((w0 >> 20) & 0x03U);
+        s.pair_state = static_cast<PairState>((w0 >> 22) & 0x03U);
+        s.remote_active = ((w0 >> 24) & 0x01U) != 0U;
+        s.role_setting = static_cast<RoleSetting>((w0 >> 25) & 0x03U);
+        s.pure_remote_mode = (w1 & 0x01U) != 0U;
+        s.effective_valid = ((w1 >> 1) & 0x01U) != 0U;
+        s.gesture_stage = static_cast<ButtonGestureStage>((w1 >> 2) & 0x03U);
+        s.gesture_slot_valid = ((w1 >> 4) & 0x01U) != 0U;
+        s.clear_feedback_cleared = ((w1 >> 5) & 0x01U) != 0U;
+        s.clear_feedback_seq = (w1 >> 6);
+        s.slot_switch_seq = w2;
+        out = s;
+        return true;
       }
     }
+    return false;
+  }
+
+  StatusSnapshot ReadStatusSnapshot() const
+  {
     StatusSnapshot s{};
-    s.active_slot = static_cast<uint8_t>(w0 & 0x07U);
-    s.valid_mask = static_cast<uint8_t>((w0 >> 3) & 0xFFU);
-    s.online_mask = static_cast<uint8_t>((w0 >> 11) & 0xFFU);
-    s.host_wireless_active = ((w0 >> 19) & 0x01U) != 0U;
-    s.role = static_cast<Role>((w0 >> 20) & 0x03U);
-    s.pair_state = static_cast<PairState>((w0 >> 22) & 0x03U);
-    s.remote_active = ((w0 >> 24) & 0x01U) != 0U;
-    s.role_setting = static_cast<RoleSetting>((w0 >> 25) & 0x03U);
-    s.pure_remote_mode = (w1 & 0x01U) != 0U;
-    s.effective_valid = ((w1 >> 1) & 0x01U) != 0U;
-    s.gesture_stage = static_cast<ButtonGestureStage>((w1 >> 2) & 0x03U);
-    s.gesture_slot_valid = ((w1 >> 4) & 0x01U) != 0U;
-    s.clear_feedback_cleared = ((w1 >> 5) & 0x01U) != 0U;
-    s.clear_feedback_seq = (w1 >> 6);
-    s.slot_switch_seq = w2;
+    for (int retry = 0; retry < 4; ++retry)
+    {
+      if (TryReadStatusSnapshot(s))
+      {
+        return s;
+      }
+    }
     return s;
   }
 
@@ -734,8 +759,14 @@ class RadioLink
       return false;
     }
     const uint8_t op = req[0];
-    // 配对占用着射频（0x21 只读槽位列表也允许查询）。 / Pairing holds the radio.
-    if (port_.Pairing() && op != Op::kSettings && op != Op::kStats &&
+    if (cap < 2U)
+    {
+      out = 0U;
+      return true;
+    }
+    // 配对占用着射频或已请求配对（0x21 只读槽位列表也允许查询）。 / Pairing holds the
+    // radio or is already pending.
+    if ((port_.Pairing() || pair_requested_) && op != Op::kSettings && op != Op::kStats &&
         !(PeerSlots > 1U && op == Op::kPeers))
     {
       out = Reply(resp, op, Status::kBusy, cap);
@@ -1540,7 +1571,7 @@ class RadioLink
         }
         mp_.peers_save_dirty = false;
         mp_.peers = updated;
-        settings_ = updated_settings;
+        SyncActivePeerToSettings();
         if (changed)
         {
           if (from_control_forward)
@@ -1608,7 +1639,6 @@ class RadioLink
   {
     port_.SetPairing(false);
     pair_requested_ = false;
-    EndPairingEpoch();
     pair_state_ = PairState::FAILED;
     if (pairing_.Done())
     {
@@ -1666,6 +1696,7 @@ class RadioLink
       }
     }
     Apply();
+    EndPairingEpoch();
   }
 
   // ---- 控制口 / Control port ----
@@ -1816,7 +1847,7 @@ class RadioLink
             mp_.peers_save_dirty = false;
             const bool slot_changed = (target != mp_.peers.active_slot);
             mp_.peers = updated;
-            settings_ = updated_settings;
+            SyncActivePeerToSettings();
             if (slot_changed)
             {
               ++mp_.slot_table_gen;
@@ -1830,6 +1861,7 @@ class RadioLink
         {
           RequestPairing();
         }
+        PublishSnapshot();
         return Reply(resp, op, Status::kOk, cap);
       }
       case Op::kStats:
