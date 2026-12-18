@@ -83,34 +83,59 @@ class RadioPort
     channel_ = channel;
   }
 
-  /// 发出一包：上一包还在发射时等待（带单调超时上限以防卡死），新包紧接着发 / Send one
+  /// 发出一包：上一包还在发射时等待（带单调超时上限以防卡死），成功返回 true / Send one
   /// packet: wait while the previous one is on air (bounded by `kTransmitBusyTimeoutUs`),
-  /// polling the radio so recovery timers can advance.
+  /// returning true when accepted or false on failure/timeout.
   static constexpr uint32_t kTransmitBusyTimeoutUs = 100'000U;
-  void Transmit(const uint8_t* packet, uint16_t size)
+  bool Transmit(const uint8_t* packet, uint16_t size)
   {
     const auto payload_len = static_cast<decltype(radio_.MaxPayload())>(size);
-    if (radio_.Send(packet, payload_len) != LibXR::ErrorCode::BUSY)
+    const auto first = radio_.Send(packet, payload_len);
+    if (first == LibXR::ErrorCode::OK)
     {
-      return;
+      return true;
+    }
+    if (first != LibXR::ErrorCode::BUSY)
+    {
+      return false;
     }
     const uint32_t deadline = NowUs() + kTransmitBusyTimeoutUs;
-    while (radio_.Send(packet, payload_len) == LibXR::ErrorCode::BUSY)
+    for (;;)
     {
+      const auto res = radio_.Send(packet, payload_len);
+      if (res == LibXR::ErrorCode::OK)
+      {
+        return true;
+      }
+      if (res != LibXR::ErrorCode::BUSY)
+      {
+        return false;
+      }
       if (static_cast<int32_t>(NowUs() - deadline) >= 0)
       {
-        break;
+        return false;
       }
     }
   }
 
-  /// 等最后一包发完，转回接收 / Wait for the last packet and return to receive.
-  void FinishSending()
+  /// 等最后一包发完，转回接收（带单调超时上限以防卡死）/ Wait for the last packet and
+  /// return to receive (bounded by `kTransmitBusyTimeoutUs`).
+  bool FinishSending()
   {
+    if (!radio_.Sending())
+    {
+      return true;
+    }
+    const uint32_t deadline = NowUs() + kTransmitBusyTimeoutUs;
     while (radio_.Sending())
     {
       radio_.Poll();
+      if (static_cast<int32_t>(NowUs() - deadline) >= 0)
+      {
+        return false;
+      }
     }
+    return true;
   }
 
   void SendMessage(uint8_t kind, uint8_t sequence, const uint8_t* data, uint16_t size)
@@ -119,15 +144,20 @@ class RadioPort
     const uint8_t count = FragmentCount(size, fragment);
     for (uint8_t i = 0; i < count; ++i)
     {
-      Transmit(tx_, BuildFragment(kind, sequence, data, size, fragment, i, tx_));
+      if (!Transmit(tx_, BuildFragment(kind, sequence, data, size, fragment, i, tx_)))
+      {
+        return;
+      }
     }
-    FinishSending();
+    (void)FinishSending();
   }
 
   void SendPing(uint8_t kind, uint8_t sequence, uint16_t session, bool renew_only = false)
   {
-    Transmit(tx_, BuildPing(kind, sequence, session, tx_, renew_only));
-    FinishSending();
+    if (Transmit(tx_, BuildPing(kind, sequence, session, tx_, renew_only)))
+    {
+      (void)FinishSending();
+    }
   }
 
   /// @brief PING 握手结果 / Outcome of a PING handshake.

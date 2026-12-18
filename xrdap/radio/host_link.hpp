@@ -638,8 +638,14 @@ class HostLink
             }
             else
             {
-              port_.Restart();
-              rdv = PingRenew(port_.kPingBudgetUs, false, false);
+              if (port_.Restart())
+              {
+                rdv = PingRenew(port_.kPingBudgetUs, false, false);
+              }
+              else
+              {
+                rdv = PingResult::TIMEOUT;
+              }
             }
             if (rdv == PingResult::OK)
             {
@@ -902,6 +908,11 @@ class HostLink
   uint8_t LockedChannel() const { return channels_.LockedChannel(); }
   const Stats& Counters() const { return stats_; }
 
+  static uint16_t FailResponse(const uint8_t* req, uint8_t* resp, uint16_t cap)
+  {
+    return Fail(req, resp, cap);
+  }
+
  private:
   // 主机等待：第一次等命令的执行加第一个应答包，之后每次加倍，至多 kMaxWaitUs，直到总共
   // 过了 kBudgetUs 加执行时间。每到一个应答包就再等 kPacketWaitUs，长应答不会被截断。
@@ -1048,8 +1059,14 @@ class HostLink
         }
         else
         {
-          port_.Restart();
-          rdv = PingRenew(port_.kPingBudgetUs, false, false);
+          if (port_.Restart())
+          {
+            rdv = PingRenew(port_.kPingBudgetUs, false, false);
+          }
+          else
+          {
+            rdv = PingResult::TIMEOUT;
+          }
         }
         if (rdv == PingResult::OK)
         {

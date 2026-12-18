@@ -468,8 +468,7 @@ class RadioLink
           }
           if (stage == ButtonGestureStage::kReadyToPair)
           {
-            mp_.pair_target_slot = pure_remote ? (slot_valid ? slot : 0U) : slot;
-            RequestPairing();
+            RequestPairingForSlot(pure_remote ? (slot_valid ? slot : 0U) : slot);
           }
           else if (stage == ButtonGestureStage::kPressed && !pure_remote &&
                    held_ms >= 50U)
@@ -506,24 +505,42 @@ class RadioLink
 
   StatusSnapshot ReadStatusSnapshot() const
   {
-    const uint32_t bits = status_bits_.load(std::memory_order_acquire);
-    const uint32_t ui = ui_bits_.load(std::memory_order_acquire);
+    uint32_t w0 = 0U;
+    uint32_t w1 = 0U;
+    uint32_t w2 = 0U;
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+      const uint32_t s1 = snap_seq_.load(std::memory_order_acquire);
+      if ((s1 & 1U) != 0U)
+      {
+        continue;
+      }
+      w0 = snap_w0_.load(std::memory_order_relaxed);
+      w1 = snap_w1_.load(std::memory_order_relaxed);
+      w2 = snap_w2_.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      const uint32_t s2 = snap_seq_.load(std::memory_order_relaxed);
+      if (s1 == s2)
+      {
+        break;
+      }
+    }
     StatusSnapshot s{};
-    s.active_slot = static_cast<uint8_t>(bits & 0x07U);
-    s.valid_mask = static_cast<uint8_t>((bits >> 3) & 0xFFU);
-    s.online_mask = static_cast<uint8_t>((bits >> 11) & 0xFFU);
-    s.host_wireless_active = ((bits >> 19) & 0x01U) != 0U;
-    s.role = static_cast<Role>((bits >> 20) & 0x03U);
-    s.pair_state = static_cast<PairState>((bits >> 22) & 0x03U);
-    s.remote_active = ((bits >> 24) & 0x01U) != 0U;
-    s.role_setting = static_cast<RoleSetting>((bits >> 25) & 0x03U);
-    s.slot_switch_seq = slot_switch_seq_.load(std::memory_order_acquire);
-    s.pure_remote_mode = (ui & 0x01U) != 0U;
-    s.effective_valid = ((ui >> 1) & 0x01U) != 0U;
-    s.gesture_stage = static_cast<ButtonGestureStage>((ui >> 2) & 0x03U);
-    s.gesture_slot_valid = ((ui >> 4) & 0x01U) != 0U;
-    s.clear_feedback_cleared = ((ui >> 5) & 0x01U) != 0U;
-    s.clear_feedback_seq = (ui >> 6);
+    s.active_slot = static_cast<uint8_t>(w0 & 0x07U);
+    s.valid_mask = static_cast<uint8_t>((w0 >> 3) & 0xFFU);
+    s.online_mask = static_cast<uint8_t>((w0 >> 11) & 0xFFU);
+    s.host_wireless_active = ((w0 >> 19) & 0x01U) != 0U;
+    s.role = static_cast<Role>((w0 >> 20) & 0x03U);
+    s.pair_state = static_cast<PairState>((w0 >> 22) & 0x03U);
+    s.remote_active = ((w0 >> 24) & 0x01U) != 0U;
+    s.role_setting = static_cast<RoleSetting>((w0 >> 25) & 0x03U);
+    s.pure_remote_mode = (w1 & 0x01U) != 0U;
+    s.effective_valid = ((w1 >> 1) & 0x01U) != 0U;
+    s.gesture_stage = static_cast<ButtonGestureStage>((w1 >> 2) & 0x03U);
+    s.gesture_slot_valid = ((w1 >> 4) & 0x01U) != 0U;
+    s.clear_feedback_cleared = ((w1 >> 5) & 0x01U) != 0U;
+    s.clear_feedback_seq = (w1 >> 6);
+    s.slot_switch_seq = w2;
     return s;
   }
 
@@ -538,10 +555,16 @@ class RadioLink
       if (mp_.peers_save_dirty &&
           static_cast<int32_t>(NowUs() - mp_.peers_save_due_us) >= 0)
       {
-        mp_.peers_save_dirty = false;
         const Settings persisted =
             BuildSettingsForSlot(mp_.peers, mp_.peers.active_slot, settings_);
-        (void)SavePeersAndSettingsNow(mp_.peers, persisted);
+        if (SavePeersAndSettingsNow(mp_.peers, persisted))
+        {
+          mp_.peers_save_dirty = false;
+        }
+        else
+        {
+          mp_.peers_save_due_us = NowUs() + kSlotSaveDebounceUs;
+        }
       }
       if (mp_.usb_reapply_pending)
       {
@@ -564,6 +587,26 @@ class RadioLink
     }
     if (!port_.Running())
     {
+      if (radio_start_failed_ && !safe_mode_ && settings_.paired != 0U &&
+          setting_ != RoleSetting::LOCAL)
+      {
+        port_.Radio().Poll();
+        if (static_cast<int32_t>(NowUs() - radio_retry_due_us_) >= 0)
+        {
+          InvokePeerMacHook(true, settings_.peer_uid);
+          if (StartRadio(settings_.rate, PairIdentity(settings_.link_id)))
+          {
+            port_.SetRunning(true);
+            radio_start_failed_ = false;
+          }
+          else
+          {
+            radio_retry_due_us_ = NowUs() + kStartRetryIntervalUs;
+          }
+        }
+        PublishSnapshot();
+        return true;
+      }
       PublishSnapshot();
       return false;
     }
@@ -629,6 +672,7 @@ class RadioLink
 
   bool Running() const { return port_.Running(); }
   bool PairingActive() const { return pair_requested_ || port_.Pairing(); }
+  uint32_t PairingEpoch() const { return pairing_epoch_.load(std::memory_order_acquire); }
   bool NeedsServiceNow() const
   {
     bool uart_needs = false;
@@ -654,21 +698,27 @@ class RadioLink
           uart_channel_.HasImmediateWork(now, max_payload, true);
       uart_needs = probe_due || host_uart_ready || remote_uart_ready;
     }
-    return pair_requested_ || port_.Pairing() || PipelineActive() ||
-           host_.InFlight() > 0U || uart_needs ||
+    return pair_requested_ || port_.Pairing() || radio_start_failed_ ||
+           PipelineActive() || host_.InFlight() > 0U || uart_needs ||
            (!port_.Radio().Sending() &&
             (remote_.Answering() || remote_.HasQueuedAnswer()));
   }
 
-  /// @brief 下一轮 Service() 开始配对；若已在配对中则忽略（不排队）/ Start pairing in
-  ///        the next Service(); ignored (not queued) when already pairing.
+  /// @brief 下一轮 Service()
+  /// 开始配对（重新绑定当前活动槽）；若已在配对中则忽略（不排队）/
+  ///        Start pairing on the current active slot in the next Service(); ignored when
+  ///        already pairing.
   void RequestPairing()
   {
-    if (port_.Pairing())
+    if (port_.Pairing() || pair_requested_)
     {
       return;
     }
-    pair_requested_ = true;
+    if constexpr (PeerSlots > 1U)
+    {
+      mp_.pair_target_slot = mp_.peers.active_slot;
+    }
+    RequestPairingInternal();
   }
 
   /// @brief 处理本类的控制口操作（settings.hpp 的 Op）/ Handle this class's control port
@@ -886,6 +936,47 @@ class RadioLink
 
   static constexpr uint32_t kSlotSaveDebounceUs = 600'000U;
   static constexpr uint32_t kPeerScanPingUs = 12'000U;
+  static constexpr uint32_t kStartRetryIntervalUs = 500'000U;
+
+  void RequestPairingInternal()
+  {
+    if (port_.Pairing() || pair_requested_)
+    {
+      return;
+    }
+    const uint32_t cur = pairing_epoch_.load(std::memory_order_relaxed);
+    if ((cur & 1U) == 0U)
+    {
+      pairing_epoch_.store(cur + 1U, std::memory_order_release);
+    }
+    pair_requested_ = true;
+  }
+
+  void RequestPairingForSlot(uint8_t slot)
+  {
+    if (port_.Pairing() || pair_requested_)
+    {
+      return;
+    }
+    if constexpr (PeerSlots > 1U)
+    {
+      mp_.pair_target_slot = (slot < PeerSlots) ? slot : mp_.peers.active_slot;
+    }
+    else
+    {
+      (void)slot;
+    }
+    RequestPairingInternal();
+  }
+
+  void EndPairingEpoch()
+  {
+    const uint32_t cur = pairing_epoch_.load(std::memory_order_relaxed);
+    if ((cur & 1U) != 0U)
+    {
+      pairing_epoch_.store(cur + 1U, std::memory_order_release);
+    }
+  }
 
   static bool IsOwnOp(uint8_t op)
   {
@@ -1077,8 +1168,13 @@ class RadioLink
         (static_cast<uint32_t>(online) << 11) | (host_wire ? (1U << 19) : 0U) |
         (role_bits << 20) | (pair_bits << 22) | (RemoteActive() ? (1U << 24) : 0U) |
         (role_set_bits << 25);
-    ui_bits_.store(ui_packed, std::memory_order_release);
-    status_bits_.store(packed, std::memory_order_release);
+    const uint32_t seq = snap_seq_.load(std::memory_order_relaxed);
+    snap_seq_.store(seq + 1U, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    snap_w0_.store(packed, std::memory_order_relaxed);
+    snap_w1_.store(ui_packed, std::memory_order_relaxed);
+    snap_w2_.store(slot_switch_seq_val_, std::memory_order_relaxed);
+    snap_seq_.store(seq + 2U, std::memory_order_release);
   }
 
   bool StartRadio(Rate rate, const Identity& identity)
@@ -1115,11 +1211,21 @@ class RadioLink
     {
       const bool started = StartRadio(settings_.rate, PairIdentity(settings_.link_id));
       port_.SetRunning(started);
+      if (!started)
+      {
+        radio_start_failed_ = true;
+        radio_retry_due_us_ = NowUs() + kStartRetryIntervalUs;
+      }
+      else
+      {
+        radio_start_failed_ = false;
+      }
     }
     else
     {
       remote_.FinishAnswer();
       port_.SetRunning(false);
+      radio_start_failed_ = false;
     }
     remote_.Reset();
     PublishSnapshot();
@@ -1165,8 +1271,17 @@ class RadioLink
   bool OnUsbCommand(Transport t, const uint8_t* req, uint16_t len, uint8_t* resp,
                     uint16_t cap, uint16_t& out)
   {
-    if (t != Transport::USB || !port_.Running() || port_.Pairing() || len == 0U)
+    if (t != Transport::USB || port_.Pairing() || len == 0U)
     {
+      return false;
+    }
+    if (!port_.Running())
+    {
+      if (setting_ == RoleSetting::HOST && settings_.paired != 0U && !safe_mode_)
+      {
+        out = HostLink<RadioT, WindowSize>::FailResponse(req, resp, cap);
+        return true;
+      }
       return false;
     }
     last_usb_us_ = NowUs();
@@ -1311,11 +1426,13 @@ class RadioLink
       {
         return false;
       }
-      const bool active_affected = (target == 0xFFU) || (target == prev_eff_slot) ||
-                                   (target == mp_.peers.active_slot);
       mp_.peers_save_dirty = false;
       mp_.peers = updated;
-      settings_ = updated_settings;
+      const uint8_t next_eff_slot = EffectiveRadioSlot();
+      const bool active_affected = (target == 0xFFU) || (target == prev_eff_slot) ||
+                                   (target == mp_.peers.active_slot) ||
+                                   (next_eff_slot != prev_eff_slot);
+      SyncActivePeerToSettings();
       if (target == 0xFFU)
       {
         mp_.online_mask = 0U;
@@ -1386,7 +1503,7 @@ class RadioLink
           SyncActivePeerToSettings();
           ++mp_.slot_table_gen;
           CancelActiveGesture();
-          slot_switch_seq_.fetch_add(1U, std::memory_order_release);
+          ++slot_switch_seq_val_;
           mp_.peers_save_dirty = true;
           mp_.peers_save_due_us = NowUs() + kSlotSaveDebounceUs;
         }
@@ -1419,7 +1536,7 @@ class RadioLink
           }
           ++mp_.slot_table_gen;
           CancelActiveGesture();
-          slot_switch_seq_.fetch_add(1U, std::memory_order_release);
+          ++slot_switch_seq_val_;
         }
         mp_.peers_save_dirty = false;
         mp_.peers = updated;
@@ -1450,14 +1567,21 @@ class RadioLink
 
   void StartPairing()
   {
+    const uint32_t cur_ep = pairing_epoch_.load(std::memory_order_relaxed);
+    if ((cur_ep & 1U) == 0U)
+    {
+      pairing_epoch_.store(cur_ep + 1U, std::memory_order_release);
+    }
     if constexpr (PeerSlots > 1U)
     {
       if (mp_.peers_save_dirty)
       {
-        mp_.peers_save_dirty = false;
         const Settings persisted =
             BuildSettingsForSlot(mp_.peers, mp_.peers.active_slot, settings_);
-        (void)SavePeersAndSettingsNow(mp_.peers, persisted);
+        if (SavePeersAndSettingsNow(mp_.peers, persisted))
+        {
+          mp_.peers_save_dirty = false;
+        }
       }
       CancelActiveGesture();
     }
@@ -1465,10 +1589,17 @@ class RadioLink
     remote_.FinishAnswer();
     ResetSessions();
     remote_.Reset();
+    InvokePeerMacHook(false, nullptr);
+    if (!StartRadio(Rate::kHigh, DefaultIdentity()))
+    {
+      port_.SetPairing(false);
+      pair_state_ = PairState::FAILED;
+      EndPairingEpoch();
+      Apply();
+      return;
+    }
     pair_state_ = PairState::RUNNING;
     port_.SetPairing(true);
-    InvokePeerMacHook(false, nullptr);
-    (void)StartRadio(Rate::kHigh, DefaultIdentity());
     pairing_.Begin();
     PublishSnapshot();
   }
@@ -1476,6 +1607,8 @@ class RadioLink
   void FinishPairing()
   {
     port_.SetPairing(false);
+    pair_requested_ = false;
+    EndPairingEpoch();
     pair_state_ = PairState::FAILED;
     if (pairing_.Done())
     {
@@ -1520,7 +1653,7 @@ class RadioLink
           mp_.slot_rssi[target] = RadioPeerRssi<RadioT>::Read(port_.Radio());
           pair_state_ = PairState::DONE;
           ++mp_.slot_table_gen;
-          slot_switch_seq_.fetch_add(1U, std::memory_order_release);
+          ++slot_switch_seq_val_;
         }
       }
       else
@@ -1548,13 +1681,14 @@ class RadioLink
     if constexpr (PeerSlots > 1U)
     {
       to_save = BuildSettingsForSlot(mp_.peers, mp_.peers.active_slot, settings);
-      mp_.peers_save_dirty = false;
       if (!SavePeersAndSettingsNow(mp_.peers, to_save))
       {
         return Reply(resp, op, Status::kError, cap);
       }
+      mp_.peers_save_dirty = false;
       ++mp_.slot_table_gen;
       CancelActiveGesture();
+      settings_ = BuildSettingsForSlot(mp_.peers, EffectiveRadioSlot(), to_save);
     }
     else
     {
@@ -1562,8 +1696,8 @@ class RadioLink
       {
         return Reply(resp, op, Status::kError, cap);
       }
+      settings_ = to_save;
     }
-    settings_ = to_save;
     ApplyAfterAnswer();
     return Reply(resp, op, Status::kOk, cap);
   }
@@ -1687,12 +1821,15 @@ class RadioLink
             {
               ++mp_.slot_table_gen;
               CancelActiveGesture();
-              slot_switch_seq_.fetch_add(1U, std::memory_order_release);
+              ++slot_switch_seq_val_;
             }
           }
-          mp_.pair_target_slot = target;
+          RequestPairingForSlot(target);
         }
-        RequestPairing();
+        else
+        {
+          RequestPairing();
+        }
         return Reply(resp, op, Status::kOk, cap);
       }
       case Op::kStats:
@@ -1782,21 +1919,40 @@ class RadioLink
       {
         return Reply(resp, Op::kChannel, Status::kBadRequest, cap);
       }
-      // 只存锁定，不重新应用设置：下次选信道时生效。 / Store the lock only, without
-      // applying the settings again: it takes effect at the next choice of channel.
-      Settings settings = settings_;
-      settings.channel_lock = mode == 0U ? 0U : static_cast<uint16_t>(channel + 1U);
-      if (!store_.Save(settings))
+      if (cap < sizeof(ChannelAnswer))
       {
-        return Reply(resp, Op::kChannel, Status::kError, cap);
+        return Reply(resp, Op::kChannel, Status::kBadRequest, cap);
       }
-      settings_ = settings;
+      // 只存锁定，不重新应用设置：下次选信道时生效；多槽纯远端回退时按持久槽构造，避免
+      // 临时回退身份落盘。
+      const uint16_t new_lock = mode == 0U ? 0U : static_cast<uint16_t>(channel + 1U);
+      if constexpr (PeerSlots > 1U)
+      {
+        Settings persisted =
+            BuildSettingsForSlot(mp_.peers, mp_.peers.active_slot, settings_);
+        persisted.channel_lock = new_lock;
+        if (!SavePeersAndSettingsNow(mp_.peers, persisted))
+        {
+          return Reply(resp, Op::kChannel, Status::kError, cap);
+        }
+        mp_.peers_save_dirty = false;
+      }
+      else
+      {
+        Settings settings = settings_;
+        settings.channel_lock = new_lock;
+        if (!store_.Save(settings))
+        {
+          return Reply(resp, Op::kChannel, Status::kError, cap);
+        }
+      }
+      settings_.channel_lock = new_lock;
     }
     else if (len != 1U)
     {
       return Reply(resp, Op::kChannel, Status::kBadRequest, cap);
     }
-    if (cap < sizeof(ChannelAnswer))
+    else if (cap < sizeof(ChannelAnswer))
     {
       return Reply(resp, Op::kChannel, Status::kBadRequest, cap);
     }
@@ -1892,7 +2048,7 @@ class RadioLink
     }
     else
     {
-      if (len != 2U || req[1] >= PeerSlots)
+      if (len != 2U || req[1] >= PeerSlots || cap < 4U)
       {
         return Reply(resp, Op::kSelectSlot, Status::kBadRequest, cap);
       }
@@ -1900,15 +2056,11 @@ class RadioLink
       {
         return Reply(resp, Op::kSelectSlot, Status::kError, cap);
       }
-      if (cap >= 4U)
-      {
-        resp[0] = Op::kSelectSlot;
-        resp[1] = Status::kOk;
-        resp[2] = mp_.peers.active_slot;
-        resp[3] = mp_.peers.slots[mp_.peers.active_slot].valid;
-        return 4U;
-      }
-      return Reply(resp, Op::kSelectSlot, Status::kOk, cap);
+      resp[0] = Op::kSelectSlot;
+      resp[1] = Status::kOk;
+      resp[2] = mp_.peers.active_slot;
+      resp[3] = mp_.peers.slots[mp_.peers.active_slot].valid;
+      return 4U;
     }
   }
 
@@ -1923,7 +2075,7 @@ class RadioLink
     else
     {
       if (len < 2U || req[1] >= PeerSlots ||
-          len > static_cast<uint16_t>(2U + kPeerAliasMax))
+          len > static_cast<uint16_t>(2U + kPeerAliasMax) || cap < 3U)
       {
         return Reply(resp, Op::kSetAlias, Status::kBadRequest, cap);
       }
@@ -1942,19 +2094,18 @@ class RadioLink
       {
         std::memcpy(updated.slots[idx].alias, req + 2U, alias_len);
       }
-      if (mp_.peer_store != nullptr && !mp_.peer_store->SavePeers(updated))
+      const Settings persisted =
+          BuildSettingsForSlot(updated, updated.active_slot, settings_);
+      if (!SavePeersAndSettingsNow(updated, persisted))
       {
         return Reply(resp, Op::kSetAlias, Status::kError, cap);
       }
+      mp_.peers_save_dirty = false;
       mp_.peers = updated;
-      if (cap >= 3U)
-      {
-        resp[0] = Op::kSetAlias;
-        resp[1] = Status::kOk;
-        resp[2] = idx;
-        return 3U;
-      }
-      return Reply(resp, Op::kSetAlias, Status::kOk, cap);
+      resp[0] = Op::kSetAlias;
+      resp[1] = Status::kOk;
+      resp[2] = idx;
+      return 3U;
     }
   }
 
@@ -1968,7 +2119,7 @@ class RadioLink
     }
     else
     {
-      if (len != 2U || (req[1] >= PeerSlots && req[1] != 0xFFU))
+      if (len != 2U || (req[1] >= PeerSlots && req[1] != 0xFFU) || cap < 3U)
       {
         return Reply(resp, Op::kClearSlot, Status::kBadRequest, cap);
       }
@@ -1977,14 +2128,10 @@ class RadioLink
       {
         return Reply(resp, Op::kClearSlot, Status::kError, cap);
       }
-      if (cap >= 3U)
-      {
-        resp[0] = Op::kClearSlot;
-        resp[1] = Status::kOk;
-        resp[2] = target;
-        return 3U;
-      }
-      return Reply(resp, Op::kClearSlot, Status::kOk, cap);
+      resp[0] = Op::kClearSlot;
+      resp[1] = Status::kOk;
+      resp[2] = target;
+      return 3U;
     }
   }
 
@@ -2007,9 +2154,9 @@ class RadioLink
         return Reply(resp, Op::kScanPeers, Status::kBadRequest, cap);
       }
       if (remote_.Executing() || remote_.Active() || remote_.Answering() ||
-          port_.Pairing() || host_.Active() || host_.InFlight() > 0U ||
-          session_wireless_ || session_local_ || uart_wireless_ ||
-          (uart_port_ != nullptr && uart_active_))
+          port_.Pairing() || pair_requested_ || PipelineActive() || host_.Active() ||
+          host_.InFlight() > 0U || session_wireless_ || session_local_ ||
+          uart_wireless_ || (uart_port_ != nullptr && uart_active_))
       {
         return Reply(resp, Op::kScanPeers, Status::kBusy, cap);
       }
@@ -2183,13 +2330,18 @@ class RadioLink
 
   PairState pair_state_ = PairState::IDLE;
   bool pair_requested_ = false;
+  std::atomic<uint32_t> pairing_epoch_{0U};
+  bool radio_start_failed_ = false;
+  uint32_t radio_retry_due_us_ = 0U;
   PeerMacFn peer_mac_fn_ = nullptr;
   void* peer_mac_ctx_ = nullptr;
   [[no_unique_address]] std::conditional_t<(PeerSlots > 1U), MultiPeerState,
                                            EmptyMultiPeerState> mp_{};
-  std::atomic<uint32_t> status_bits_{0U};
-  std::atomic<uint32_t> ui_bits_{0U};
-  std::atomic<uint32_t> slot_switch_seq_{0U};
+  uint32_t slot_switch_seq_val_ = 0U;
+  std::atomic<uint32_t> snap_seq_{0U};
+  std::atomic<uint32_t> snap_w0_{0U};
+  std::atomic<uint32_t> snap_w1_{0U};
+  std::atomic<uint32_t> snap_w2_{0U};
 };
 
 }  // namespace XrDap::Radio

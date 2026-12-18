@@ -612,3 +612,201 @@ TEST(radio_multi_peer_pure_remote_fallback_and_symmetric_button)
   (void)dut.Service();
   CHECK(dut.PairingActive());
 }
+
+// Court R2->R3 回归验证：纯远端回退期间 0x19/0x23/非活动槽 Clear 不污染持久化与 0x13；
+// 失败的防抖保存保持 dirty 并重试；强制 HOST 射频启动失败不落入本地目标并可自恢复；
+// StartPairing 失败不进入 RUNNING 并恢复偶代次；0x25 检查 PipelineActive；cap 检查前置；
+// FinishSending 100 ms 超时不卡死。
+TEST(radio_multi_peer_court_r2_boundary_fixes)
+{
+  VirtualClock::StartBeforeWrap(VirtualClock::kLeadUs);
+
+  // 1. 纯远端回退隔离 + 失败防抖重试 + 0x19/0x22/0x23/0x24 cap 前置校验 + 0x25
+  // PipelineActive
+  {
+    Air air;
+    RssiFakeRadio r_dut(air);
+    FakeExec e_dut;
+    MemPeerStore store;
+    const uint8_t uid_dut[kUidSize] = {0x10, 0x15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0};
+    const uint8_t uid_p1[kUidSize] = {0x20, 0x25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1};
+    const uint8_t uid_p4[kUidSize] = {0x30, 0x25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 4};
+
+    PeerTableData table{};
+    table.active_slot = 2U;  // 空槽
+    table.slots[1].valid = 1U;
+    table.slots[1].link_id = LinkId(uid_dut, uid_p1);
+    std::memcpy(table.slots[1].peer_uid, uid_p1, kUidSize);
+    table.slots[4].valid = 1U;
+    table.slots[4].link_id = LinkId(uid_dut, uid_p4);
+    std::memcpy(table.slots[4].peer_uid, uid_p4, kUidSize);
+
+    MultiLink dut(r_dut, e_dut, store, uid_dut);
+    Settings s{};
+    dut.BeginWithPeers(s, table, store, false);
+    dut.SetUsbHostAttached(false);
+    CHECK(dut.Running());
+
+    std::vector<uint8_t> ans;
+    // cap 不足时 0x19 / 0x22 / 0x23 / 0x24 均应先拒收且不改状态或触发保存。
+    const uint32_t saves0 = store.peer_saves;
+    uint8_t tiny[3]{};
+    uint16_t tiny_out = 0U;
+    const uint8_t ch_req[3] = {Op::kChannel, 1U, 20U};
+    CHECK(dut.HandleControl(ch_req, sizeof(ch_req), tiny, 3U, tiny_out));
+    CHECK_EQ(tiny[1], Status::kBadRequest);
+    const uint8_t sel_req[2] = {Op::kSelectSlot, 1U};
+    CHECK(dut.HandleControl(sel_req, sizeof(sel_req), tiny, 3U, tiny_out));
+    CHECK_EQ(tiny[1], Status::kBadRequest);
+    const uint8_t alias_req[3] = {Op::kSetAlias, 1U, 'a'};
+    CHECK(dut.HandleControl(alias_req, sizeof(alias_req), tiny, 2U, tiny_out));
+    CHECK_EQ(tiny[1], Status::kBadRequest);
+    const uint8_t clr_req[2] = {Op::kClearSlot, 4U};
+    CHECK(dut.HandleControl(clr_req, sizeof(clr_req), tiny, 2U, tiny_out));
+    CHECK_EQ(tiny[1], Status::kBadRequest);
+    CHECK_EQ(store.peer_saves, saves0);
+
+    // 0x19 锁信道、0x23 改别名、0x24 清除非活动槽 4：持久化 cfg 应保持槽 2 未配对，
+    // 而运行中 0x13 仍报告回退槽 1 的已配对状态。
+    CHECK_EQ(MultiControl(dut, {Op::kChannel, 1U, 20U}, &ans), Status::kOk);
+    CHECK_EQ(store.settings.paired, 0U);
+    CHECK_EQ(store.settings.link_id, 0U);
+    CHECK_EQ(store.settings.channel_lock, static_cast<uint16_t>(21U));
+
+    CHECK_EQ(MultiControl(dut, {Op::kSetAlias, 1U, 'p', '1'}, &ans), Status::kOk);
+    CHECK_EQ(store.settings.paired, 0U);
+
+    CHECK_EQ(MultiControl(dut, {Op::kClearSlot, 4U}, &ans), Status::kOk);
+    CHECK_EQ(store.settings.paired, 0U);
+    CHECK_EQ(store.peers.active_slot, 2U);
+    CHECK_EQ(MultiControl(dut, {Op::kSettings}, &ans), Status::kOk);
+    CHECK_EQ(ans.size(), sizeof(SettingsAnswer));
+    SettingsAnswer sa{};
+    std::memcpy(&sa, ans.data(), sizeof(sa));
+    CHECK_EQ(sa.paired, 1U);
+    uint32_t rep_lid = 0U;
+    for (int i = 0; i < 4; ++i)
+    {
+      rep_lid |= static_cast<uint32_t>(sa.link_id[i]) << (8 * i);
+    }
+    CHECK_EQ(rep_lid, table.slots[1].link_id);
+
+    // 重连 USB 後切槽短按 + 失败防抖保留 dirty 并最终重试成功。
+    dut.SetUsbHostAttached(true);
+    dut.CycleSlot();  // 2 -> 3
+    CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 3U);
+    CHECK(dut.PendingPeerSave());
+    store.fail_save = true;
+    VirtualClock::Advance(700'000U);
+    (void)dut.Service();
+    CHECK(dut.PendingPeerSave());
+    store.fail_save = false;
+    VirtualClock::Advance(700'000U);
+    (void)dut.Service();
+    CHECK(!dut.PendingPeerSave());
+    CHECK_EQ(store.peers.active_slot, 3U);
+
+    // 强制 HOST 启用流水线时 0x25 返回 kBusy（即便 InFlight==0）。
+    CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 1U}, &ans), Status::kOk);
+    CHECK_EQ(
+        MultiControl(dut, {Op::kSetRole, static_cast<uint8_t>(RoleSetting::HOST)}, &ans),
+        Status::kOk);
+    auto take_none = [](void*, uint8_t*, uint16_t, uint16_t&, uint32_t&) -> bool
+    { return false; };
+    auto sub_ok = [](void*, uint32_t, const uint8_t*, uint16_t) -> bool { return true; };
+    dut.SetUsbPipe(take_none, sub_ok, nullptr);
+    CHECK(dut.PipelineActive());
+    CHECK_EQ(MultiControl(dut, {Op::kScanPeers}, &ans), Status::kBusy);
+    dut.SetUsbPipe(nullptr, nullptr, nullptr);
+
+    // RequestPairing() 公开入口应重新绑定到当前 active_slot。
+    CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 6U}, &ans), Status::kOk);
+    dut.RequestPairing();
+    CHECK_EQ(dut.PairingEpoch() & 1U, 1U);
+  }
+
+  // 2. StartRadio 失败（强制 HOST 不落入本地执行，且 Service Poll+恢复；StartPairing
+  // 失败不进 RUNNING 并恢复偶代次）+ FinishSending 超时上限。
+  struct FlakyRadio
+  {
+    LibXR::ErrorCode Start(const LinkParams&)
+    {
+      ++starts;
+      return fail_start ? LibXR::ErrorCode::FAILED : LibXR::ErrorCode::OK;
+    }
+    LibXR::ErrorCode Tune(uint32_t) { return LibXR::ErrorCode::OK; }
+    uint16_t MaxPayload() const { return 255U; }
+    LibXR::ErrorCode Send(const uint8_t*, uint16_t) { return LibXR::ErrorCode::OK; }
+    bool Sending() const { return always_sending; }
+    void Poll()
+    {
+      ++polls;
+      if (advance_on_poll)
+      {
+        VirtualClock::Advance(25'000U);
+      }
+    }
+    int Receive(uint8_t*) { return 0; }
+    int16_t RssiInstant() { return -200; }
+    void PrepareSend() {}
+    uint32_t TxPackets() const { return 0U; }
+    uint32_t TxErrors() const { return 0U; }
+    uint32_t RxPackets() const { return 0U; }
+    uint32_t RxErrors() const { return 0U; }
+    uint32_t Rearms() const { return 0U; }
+    uint32_t Restarts() const { return starts; }
+    bool fail_start = true;
+    bool always_sending = false;
+    bool advance_on_poll = false;
+    uint32_t starts = 0U;
+    uint32_t polls = 0U;
+  };
+
+  {
+    FlakyRadio flaky;
+    FakeExec exec;
+    FakeStore fstore;
+    const uint8_t uid_a[kUidSize] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    RadioLink<FlakyRadio, FakeExec> link(flaky, exec, fstore, uid_a);
+    Settings s{};
+    s.role = RoleSetting::HOST;
+    s.paired = 1U;
+    s.link_id = 0x12345678U;
+    std::memset(s.peer_uid, 0xAB, kUidSize);
+    link.Begin(s, false);
+
+    CHECK(!link.Running());
+    const auto cmd = Command(Byte(DapCmd::CONNECT), 2);
+    uint8_t resp[16]{};
+    uint16_t out = 0U;
+    CHECK(exec.UsbInto(cmd, resp, sizeof(resp), out));
+    CHECK_EQ(out, 2U);
+    CHECK_EQ(resp[0], Byte(DapCmd::CONNECT));
+    CHECK_EQ(resp[1], Byte(DapStatus::ERROR));
+    CHECK_EQ(exec.executed, 0U);
+
+    // 启动失败期 Service() 持续驱动 Poll() 并按 500 ms 重试恢复。
+    CHECK(link.NeedsServiceNow());
+    CHECK(link.Service());
+    CHECK(flaky.polls >= 1U);
+    flaky.fail_start = false;
+    VirtualClock::Advance(600'000U);
+    CHECK(link.Service());
+    CHECK(link.Running());
+
+    // 配对启动失败不进入 RUNNING，且 PairingEpoch 恢复为偶数。
+    flaky.fail_start = true;
+    link.RequestPairing();
+    CHECK_EQ(link.PairingEpoch() & 1U, 1U);
+    (void)link.Service();
+    CHECK(!link.PairingActive());
+    CHECK(link.Pairing() == PairState::FAILED);
+    CHECK_EQ(link.PairingEpoch() & 1U, 0U);
+
+    // FinishSending 在 always_sending 下按 100 ms 上限退出。
+    flaky.always_sending = true;
+    flaky.advance_on_poll = true;
+    RadioPort<FlakyRadio> fport(flaky);
+    CHECK(!fport.FinishSending());
+  }
+}
