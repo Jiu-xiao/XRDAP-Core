@@ -122,9 +122,11 @@ struct RadioMaxPayload<RadioT, std::void_t<decltype(RadioT::kMaxPayload)>>
 /// override these constants.
 struct DefaultChannelProfile
 {
-  static constexpr uint8_t kScanFirst = 0U;
-  static constexpr uint8_t kScanLast = 158U;
-  static constexpr uint8_t kScanStep = 2U;
+  static constexpr uint8_t kScanCount = 80U;
+  static constexpr uint8_t ScanChannel(uint8_t idx)
+  {
+    return static_cast<uint8_t>(idx * 2U);
+  }
   static constexpr uint8_t kScanPasses = 4U;
   static constexpr uint32_t kSettleUs = 300U;
   static constexpr uint32_t kDwellUs = 1'500U;

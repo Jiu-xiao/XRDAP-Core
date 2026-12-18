@@ -35,9 +35,9 @@ template <typename RadioT>
 class ChannelPicker
 {
   using Profile = RadioChannelProfile<RadioT>;
-  static_assert(Profile::kScanStep > 0U && Profile::kScanFirst <= Profile::kScanLast &&
-                    Profile::kScanLast < kChannels && Profile::kScanPasses > 0U &&
-                    Profile::kBanSpan > 0U,
+  static_assert(Profile::kScanCount > 0U && Profile::kScanPasses > 0U &&
+                    Profile::kBanSpan > 0U && Profile::ScanChannel(0U) < kChannels &&
+                    Profile::ScanChannel(Profile::kScanCount - 1U) < kChannels,
                 "invalid RadioChannelProfile");
 
  public:
@@ -227,12 +227,13 @@ class ChannelPicker
     channels_.ClearSamples();
     for (uint8_t pass = 0; pass < Profile::kScanPasses; ++pass)
     {
-      for (uint16_t channel = Profile::kScanFirst;
-           channel <= Profile::kScanLast && channel < kChannels;
-           channel = static_cast<uint16_t>(channel + Profile::kScanStep))
+      for (uint8_t idx = 0; idx < Profile::kScanCount; ++idx)
       {
-        channels_.Merge(static_cast<uint8_t>(channel),
-                        Measure(static_cast<uint8_t>(channel)));
+        const uint8_t channel = Profile::ScanChannel(idx);
+        if (IsChannel(channel))
+        {
+          channels_.Merge(channel, Measure(channel));
+        }
       }
     }
     port_.TuneTo(back);
@@ -248,14 +249,11 @@ class ChannelPicker
     {
       return locked;
     }
-    static constexpr uint8_t kScanPoints = static_cast<uint8_t>(
-        ((Profile::kScanLast - Profile::kScanFirst) / Profile::kScanStep) + 1U);
     const uint32_t id = settings_.link_id;
-    const uint8_t start =
-        (id == 0U) ? Profile::kScanFirst
-                   : static_cast<uint8_t>(Profile::kScanFirst +
-                                          ((((id * 2654435761U) >> 24) % kScanPoints) *
-                                           Profile::kScanStep));
+    const uint8_t start = (id == 0U)
+                              ? Profile::ScanChannel(0U)
+                              : Profile::ScanChannel(static_cast<uint8_t>(
+                                    ((id * 2654435761U) >> 24) % Profile::kScanCount));
     const uint8_t best = channels_.Best(NowUs64(), Profile::kBanSpan, start);
     return best != kNoChannel ? best : kControlChannel;
   }

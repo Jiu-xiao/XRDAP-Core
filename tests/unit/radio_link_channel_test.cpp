@@ -392,13 +392,16 @@ struct WifiFakeRadio final : FakeRadio
   using FakeRadio::FakeRadio;
   struct ChannelProfile
   {
-    static constexpr uint8_t kScanFirst = 20U;
-    static constexpr uint8_t kScanLast = 140U;
-    static constexpr uint8_t kScanStep = 10U;
+    static constexpr uint8_t kScanCount = 4U;
+    static constexpr uint8_t ScanChannel(uint8_t idx)
+    {
+      constexpr uint8_t kOrtho[4] = {20U, 70U, 120U, 140U};
+      return kOrtho[idx % 4U];
+    }
     static constexpr uint8_t kScanPasses = 4U;
     static constexpr uint32_t kSettleUs = 300U;
-    static constexpr uint32_t kDwellUs = 6'000U;
-    static constexpr uint8_t kBanSpan = 25U;
+    static constexpr uint32_t kDwellUs = 20'000U;
+    static constexpr uint8_t kBanSpan = 10U;
   };
 };
 }  // namespace
@@ -408,8 +411,13 @@ TEST(radio_link_custom_wifi_channel_profile)
   auto hz_to_idx = [](uint32_t hz) -> uint8_t
   { return static_cast<uint8_t>((hz - 2'402'000'000U) / 500'000U); };
 
-  // 1. Verify scan grid (only 20,30,...,140, < 1 s) and wide ban_span (>= 25 away)
+  // 1. Verify scan list (only {20, 70, 120, 140}, < 1 s), ban_span=10 behavior, and jump
   {
+    ChannelTable ortho_bans;
+    ortho_bans.Ban(120U, 1'000ULL);
+    CHECK(ortho_bans.Banned(120U, 1'000ULL, WifiFakeRadio::ChannelProfile::kBanSpan));
+    CHECK(!ortho_bans.Banned(140U, 1'000ULL, WifiFakeRadio::ChannelProfile::kBanSpan));
+
     Air air;
     WifiFakeRadio radio_a(air);
     WifiFakeRadio radio_b(air);
@@ -440,13 +448,9 @@ TEST(radio_link_custom_wifi_channel_profile)
       {
         return -200;
       }
-      if (idx == 30U || idx == 40U)
+      if (idx == 70U)
       {
         return -195;
-      }
-      if (idx == 50U)
-      {
-        return -190;
       }
       return -150;
     };
@@ -460,12 +464,12 @@ TEST(radio_link_custom_wifi_channel_profile)
 
     for (uint8_t idx = 0; idx < kChannels; ++idx)
     {
-      const bool expect_grid = (idx >= 20U && idx <= 140U && ((idx - 20U) % 10U) == 0U);
+      const bool expect_grid = (idx == 20U || idx == 70U || idx == 120U || idx == 140U);
       CHECK_EQ(scanned[idx], expect_grid);
     }
 
     // Drop data commands on Ch 1 (20) so host triggers Reselect() while control kChannel
-    // still reaches the peer; with ban_span=25, neighbors 30 & 40 are skipped -> 50.
+    // still reaches the peer; next quiet orthogonal candidate is Ch 6 (70).
     air.lose = [](const Flight& f)
     { return f.params.frequency_hz == ChannelHz(20U) && f.data[0] == kCommand; };
     const auto xfer = Command(Byte(DapCmd::TRANSFER), 64);
@@ -476,11 +480,11 @@ TEST(radio_link_custom_wifi_channel_profile)
     }
     CHECK(ok);
     const uint8_t next_idx = hz_to_idx(radio_a.Frequency());
-    CHECK_EQ(next_idx, 50U);
+    CHECK_EQ(next_idx, 70U);
     CHECK(radio_a.Frequency() == radio_b.Frequency());
   }
 
-  // 2. Verify link_id spreads tied clean channels across different Wi-Fi center points.
+  // 2. Verify link_id spreads tied clean channels across {20, 70, 120, 140}.
   std::vector<uint8_t> chosen;
   for (uint8_t seed = 1; seed <= 8; ++seed)
   {
@@ -508,11 +512,11 @@ TEST(radio_link_custom_wifi_channel_profile)
     const auto connect = Command(Byte(DapCmd::CONNECT), 2);
     CHECK(exec_a.Usb(connect) == Expected(connect));
     const uint8_t idx = hz_to_idx(radio_a.Frequency());
-    CHECK(idx >= 20U && idx <= 140U && ((idx - 20U) % 10U) == 0U);
+    CHECK(idx == 20U || idx == 70U || idx == 120U || idx == 140U);
     if (std::find(chosen.begin(), chosen.end(), idx) == chosen.end())
     {
       chosen.push_back(idx);
     }
   }
-  CHECK(chosen.size() >= 4U);
+  CHECK(chosen.size() >= 3U);
 }
