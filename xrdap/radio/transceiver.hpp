@@ -144,4 +144,20 @@ struct RadioChannelProfile<RadioT, std::void_t<typename RadioT::ChannelProfile>>
 {
 };
 
+/// 可选对端 RSSI 读取特性：若收发器实现 `int8_t LastPeerRssi() const` 则返回最近一次来自
+/// 配对对端的有效包 RSSI（dBm），否则返回 `-128`（未知）/ Optional peer RSSI trait:
+/// returns `radio.LastPeerRssi()` if defined, or `-128` (unknown).
+template <typename RadioT, typename = void>
+struct RadioPeerRssi
+{
+  static int8_t Read(const RadioT&) { return static_cast<int8_t>(-128); }
+};
+
+template <typename RadioT>
+struct RadioPeerRssi<RadioT,
+                     std::void_t<decltype(std::declval<const RadioT&>().LastPeerRssi())>>
+{
+  static int8_t Read(const RadioT& radio) { return radio.LastPeerRssi(); }
+};
+
 }  // namespace XrDap::Radio

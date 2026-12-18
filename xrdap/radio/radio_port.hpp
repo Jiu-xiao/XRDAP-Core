@@ -178,6 +178,37 @@ class RadioPort
     return PingEx(session, timeout_us, allow_extra_rx, false) == PingResult::OK;
   }
 
+  /// @brief 主机：无破坏性在线探测（发 `PING(0, renew_only=true)`，远端收到只回 `PONG` 不
+  ///        重建也不终止其当前会话；收到匹配序号的任意 `PONG` 即返回 true）/
+  ///        Non-destructive peer liveness probe (`PING(0, renew_only=true)`): remote
+  ///        echoes its session without mutating any lease; any matching-sequence `PONG`
+  ///        returns true.
+  bool PingProbe(uint32_t timeout_us)
+  {
+    if (!running_)
+    {
+      return false;
+    }
+    const uint8_t sequence = NextSequence();
+    const uint32_t begin = NowUs();
+    do
+    {
+      SendPing(kPing, sequence, 0U, true);
+      const uint32_t deadline = NowUs() + PingWaitUs();
+      while (static_cast<int32_t>(deadline - NowUs()) > 0)
+      {
+        radio_.Poll();
+        uint16_t echoed = 0U;
+        const int n = radio_.Receive(rx_);
+        if (n > 0 && rx_[0] == kPong && rx_[1] == sequence && ParsePing(rx_, n, echoed))
+        {
+          return true;
+        }
+      }
+    } while (NowUs() - begin < timeout_us);
+    return false;
+  }
+
   /// 主机：wait_us 内等一个 kind 类型、序号为 sequence 的包，收到时它在 Rx() 里 / Host:
   /// wait up to wait_us for a packet of `kind` with `sequence`; it is in Rx() then.
   int AwaitReply(uint8_t kind, uint8_t sequence, uint32_t wait_us)

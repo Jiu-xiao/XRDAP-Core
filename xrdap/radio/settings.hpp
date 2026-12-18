@@ -92,8 +92,28 @@ inline constexpr uint8_t kUnpair = 0x16;
 /// / read the channel, or `19 mode channel` to set it: mode 0 automatic, 1 locked
 /// (stored); answered with ChannelAnswer
 inline constexpr uint8_t kChannel = 0x19;
-/// `20` 开始配对 / start pairing
+/// `20 [slot]` 开始配对（多槽探针可附带目标槽位 0..7）/ start pairing (multi-peer
+/// probes optionally pass target slot 0..7)
 inline constexpr uint8_t kPair = 0x20;
+/// `21` 读 8 槽摘要（PeerSummaryAnswer），或 `21 slot`
+/// 读单槽详情（PeerSlotAnswer）；仅多槽 探针支持 / read 8-slot summary
+/// (`PeerSummaryAnswer`) or `21 slot` detail
+/// (`PeerSlotAnswer`); multi-peer probes only
+inline constexpr uint8_t kPeers = 0x21;
+/// `22 slot` 切换当前活动槽位（0..7），应答 `[22, status, active_slot, valid]`；仅多槽
+/// / switch active slot (0..7), answered with `[22, status, active_slot, valid]`;
+/// multi-peer only
+inline constexpr uint8_t kSelectSlot = 0x22;
+/// `23 slot [alias...]` 设置或清空槽位别名（0..16 字节 UTF-8），应答 `[23, status,
+/// slot]`； 仅多槽 / set or clear slot alias (0..16 UTF-8 bytes); multi-peer only
+inline constexpr uint8_t kSetAlias = 0x23;
+/// `24 slot` 清除指定槽位（或 `0xFF` 清空全部），应答 `[24, status, slot]`；仅多槽 /
+/// clear one slot (or `0xFF` for all slots); multi-peer only
+inline constexpr uint8_t kClearSlot = 0x24;
+/// `25 [mask]` 对已配对槽位在控制信道发无破坏性心跳扫描在线状态与 RSSI，应答
+/// `PeerSummaryAnswer`； 仅多槽 / probe occupied slots on F (non-destructive PING) for
+/// online status & RSSI, answered with `PeerSummaryAnswer`; multi-peer only
+inline constexpr uint8_t kScanPeers = 0x25;
 /// `30 request` 把一个控制请求（不能是 0x30）经无线发给对方，应答为对方的应答 / send a
 /// control request (not another 0x30) to the peer over the radio; the answer is the
 /// peer's

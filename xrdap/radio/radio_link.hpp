@@ -43,8 +43,10 @@
 // Context: every member is called in the execution context only (the main loop of a
 // single-loop probe). Service() is called once per round.
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "xrdap/control/control.hpp"
 #include "xrdap/protocol/dap_cmd.hpp"
@@ -52,14 +54,32 @@
 #include "xrdap/radio/host_link.hpp"
 #include "xrdap/radio/identity.hpp"
 #include "xrdap/radio/pairing.hpp"
+#include "xrdap/radio/peer_table.hpp"
 #include "xrdap/radio/radio_port.hpp"
 #include "xrdap/radio/remote_link.hpp"
 #include "xrdap/radio/settings.hpp"
+#include "xrdap/radio/transceiver.hpp"
 #include "xrdap/radio/uart_channel.hpp"
 #include "xrdap/session/transport.hpp"
 
 namespace XrDap::Radio
 {
+
+struct EmptyMultiPeerState
+{
+};
+
+struct MultiPeerState
+{
+  PeerTableData peers{};
+  PeerStore* peer_store = nullptr;
+  uint8_t online_mask = 0U;
+  int8_t slot_rssi[kMaxPeerSlots] = {kRssiUnknown, kRssiUnknown, kRssiUnknown,
+                                     kRssiUnknown, kRssiUnknown, kRssiUnknown,
+                                     kRssiUnknown, kRssiUnknown};
+  bool peers_save_dirty = false;
+  uint32_t peers_save_due_us = 0U;
+};
 
 /// @brief 无线 DAP 会话 / DAP sessions over the radio.
 /// @tparam RadioT 收发器驱动（transceiver.hpp）/ Transceiver driver (transceiver.hpp).
@@ -69,15 +89,36 @@ namespace XrDap::Radio
 /// @tparam UartChunkCap 无线串口子信道单包缓冲上限（默认 kUartMaxChunk = 512 B；RAM 紧张
 ///         平台如 SX1281 可按实际 MTU 传 237 B 节省内存）/ Radio UART chunk storage cap
 ///         (defaults to 512 B; RAM-tight SX1281 boards may pass 237 B).
+/// @tparam PeerSlots 1 对多配对槽位数（1 = 传统单对端，8 = RMLINK-S3 1 对多）/
+///         Peer slot count (1 = legacy 1:1, kMaxPeerSlots = RMLINK-S3 1-to-N).
 template <typename RadioT, typename ExecT, uint8_t WindowSize = 1,
-          uint16_t UartChunkCap = kUartMaxChunk>
+          uint16_t UartChunkCap = kUartMaxChunk, uint8_t PeerSlots = 1>
 class RadioLink
 {
+  static_assert(PeerSlots == 1U || PeerSlots == kMaxPeerSlots,
+                "PeerSlots must be 1 or kMaxPeerSlots");
+
  public:
   using TakeUsbFn = bool (*)(void* ctx, uint8_t* out, uint16_t cap, uint16_t& len,
                              uint32_t& epoch);
   using SubmitUsbFn = bool (*)(void* ctx, uint32_t epoch, const uint8_t* resp,
                                uint16_t len);
+  using PeerMacFn = void (*)(void* ctx, bool has_peer, const uint8_t* peer_uid);
+
+  /// 线程安全的状态灯快照（从单 32 位原子字与单调切槽序号解码）/ Thread-safe status
+  /// snapshot decoded from a single 32-bit atomic word + monotonic slot switch sequence.
+  struct StatusSnapshot
+  {
+    uint8_t active_slot = 0U;
+    uint8_t valid_mask = 0U;
+    uint8_t online_mask = 0U;
+    bool host_wireless_active = false;
+    Role role = Role::LOCAL;
+    RoleSetting role_setting = RoleSetting::AUTO;
+    PairState pair_state = PairState::IDLE;
+    bool remote_active = false;
+    uint32_t slot_switch_seq = 0U;
+  };
   /// @param radio 收发器 / The transceiver.
   /// @param exec 执行器：远端经它执行命令，主机经它的转发钩子拿到 USB 命令 / The
   ///        executor: the remote executes commands through it, the host gets USB
@@ -106,6 +147,16 @@ class RadioLink
     usb_take_ = take;
     usb_submit_ = submit;
     usb_ctx_ = ctx;
+  }
+
+  /// @brief 注册射频硬件对端单播 MAC 更新钩子（在 Apply / Scan / Pairing
+  /// 启动收发器前调用）/
+  ///        Register a hook to update the radio driver's peer unicast MAC before
+  ///        StartRadio() runs.
+  void SetPeerMacHook(PeerMacFn fn, void* ctx)
+  {
+    peer_mac_fn_ = fn;
+    peer_mac_ctx_ = ctx;
   }
 
   /// @brief 注册或注销无线串口后端；未注册时现有 DAP 路径零开销、零空口额外包 / Attach
@@ -202,9 +253,88 @@ class RadioLink
   void Begin(const Settings& settings, bool safe_mode)
   {
     settings_ = settings;
+    if constexpr (PeerSlots > 1U)
+    {
+      mp_.peers = MigrateLegacyPeer(settings);
+      mp_.peer_store = nullptr;
+      mp_.online_mask = 0U;
+      for (uint8_t i = 0U; i < kMaxPeerSlots; ++i)
+      {
+        mp_.slot_rssi[i] = kRssiUnknown;
+      }
+    }
     safe_mode_ = safe_mode;
     exec_.SetForwarder(&RadioLink::ForwardHook, this);
     Apply();
+  }
+
+  /// @brief 1 对多模式启动：加载 8 槽配对表并与通用设置同步后生效 / Start with a
+  ///        persisted 8-slot peer table (PeerSlots > 1 only).
+  void BeginWithPeers(const Settings& settings, const PeerTableData& peers,
+                      PeerStore& peer_store, bool safe_mode)
+  {
+    settings_ = settings;
+    if constexpr (PeerSlots > 1U)
+    {
+      mp_.peers = peers;
+      mp_.peer_store = &peer_store;
+      if (mp_.peers.active_slot >= PeerSlots)
+      {
+        mp_.peers.active_slot = 0U;
+      }
+      mp_.online_mask = 0U;
+      for (uint8_t i = 0U; i < kMaxPeerSlots; ++i)
+      {
+        mp_.slot_rssi[i] = kRssiUnknown;
+      }
+      mp_.peers_save_dirty = false;
+      SyncActivePeerToSettings();
+    }
+    else
+    {
+      (void)peers;
+      (void)peer_store;
+    }
+    safe_mode_ = safe_mode;
+    exec_.SetForwarder(&RadioLink::ForwardHook, this);
+    Apply();
+  }
+
+  /// @brief 物理按键短按切换下一槽位（循环 0..PeerSlots-1，防抖写 NVS，零停机立即切换）/
+  ///        Cycle active_slot across 0..PeerSlots-1 (physical short-press key), with
+  ///        debounced NVS persistence and instant transceiver switch.
+  void CycleSlot()
+  {
+    if constexpr (PeerSlots > 1U)
+    {
+      const uint8_t next = static_cast<uint8_t>((mp_.peers.active_slot + 1U) % PeerSlots);
+      (void)SelectSlot(next, /*defer_nvs_save=*/true, /*from_control_forward=*/false);
+    }
+  }
+
+  bool PendingPeerSave() const
+  {
+    if constexpr (PeerSlots > 1U)
+    {
+      return mp_.peers_save_dirty;
+    }
+    return false;
+  }
+
+  StatusSnapshot ReadStatusSnapshot() const
+  {
+    const uint32_t bits = status_bits_.load(std::memory_order_acquire);
+    StatusSnapshot s{};
+    s.active_slot = static_cast<uint8_t>(bits & 0x07U);
+    s.valid_mask = static_cast<uint8_t>((bits >> 3) & 0xFFU);
+    s.online_mask = static_cast<uint8_t>((bits >> 11) & 0xFFU);
+    s.host_wireless_active = ((bits >> 19) & 0x01U) != 0U;
+    s.role = static_cast<Role>((bits >> 20) & 0x03U);
+    s.pair_state = static_cast<PairState>((bits >> 22) & 0x03U);
+    s.remote_active = ((bits >> 24) & 0x01U) != 0U;
+    s.role_setting = static_cast<RoleSetting>((bits >> 25) & 0x03U);
+    s.slot_switch_seq = slot_switch_seq_.load(std::memory_order_acquire);
+    return s;
   }
 
   /// @brief 主循环每轮调用：配对、远端应答与执行、主机心跳 / Call every round of the main
@@ -213,6 +343,15 @@ class RadioLink
   ///         main loop should not wait.
   bool Service()
   {
+    if constexpr (PeerSlots > 1U)
+    {
+      if (mp_.peers_save_dirty &&
+          static_cast<int32_t>(NowUs() - mp_.peers_save_due_us) >= 0)
+      {
+        mp_.peers_save_dirty = false;
+        (void)SavePeersNow();
+      }
+    }
     if (pair_requested_ && !remote_.Answering())
     {
       pair_requested_ = false;
@@ -224,10 +363,12 @@ class RadioLink
       {
         FinishPairing();
       }
+      PublishSnapshot();
       return true;
     }
     if (!port_.Running())
     {
+      PublishSnapshot();
       return false;
     }
     if (setting_ == RoleSetting::AUTO && session_local_ &&
@@ -262,6 +403,8 @@ class RadioLink
       default:
         break;
     }
+    UpdateLivePeerStatus();
+    PublishSnapshot();
     return true;
   }
 
@@ -335,8 +478,9 @@ class RadioLink
       out = Control::StatusOnly(op, Control::kStatusBadRequest, resp, cap);
       return true;
     }
-    // 配对占用着射频。 / Pairing holds the radio.
-    if (port_.Pairing() && op != Op::kSettings && op != Op::kStats)
+    // 配对占用着射频（0x21 只读槽位列表也允许查询）。 / Pairing holds the radio.
+    if (port_.Pairing() && op != Op::kSettings && op != Op::kStats &&
+        !(PeerSlots > 1U && op == Op::kPeers))
     {
       out = Reply(resp, op, Status::kBusy, cap);
       return true;
@@ -534,11 +678,122 @@ class RadioLink
     }
   }
 
+  static constexpr uint32_t kSlotSaveDebounceUs = 600'000U;
+  static constexpr uint32_t kPeerScanPingUs = 12'000U;
+
   static bool IsOwnOp(uint8_t op)
   {
-    return op == Op::kRole || op == Op::kStats || op == Op::kSettings ||
-           op == Op::kSetRole || op == Op::kSetRate || op == Op::kUnpair ||
-           op == Op::kChannel || op == Op::kPair || op == Op::kForward;
+    if (op == Op::kRole || op == Op::kStats || op == Op::kSettings ||
+        op == Op::kSetRole || op == Op::kSetRate || op == Op::kUnpair ||
+        op == Op::kChannel || op == Op::kPair || op == Op::kForward)
+    {
+      return true;
+    }
+    if constexpr (PeerSlots > 1U)
+    {
+      return op == Op::kPeers || op == Op::kSelectSlot || op == Op::kSetAlias ||
+             op == Op::kClearSlot || op == Op::kScanPeers;
+    }
+    return false;
+  }
+
+  void InvokePeerMacHook(bool has_peer, const uint8_t* peer_uid)
+  {
+    if (peer_mac_fn_ != nullptr)
+    {
+      peer_mac_fn_(peer_mac_ctx_, has_peer, peer_uid);
+    }
+  }
+
+  void SyncActivePeerToSettings()
+  {
+    if constexpr (PeerSlots > 1U)
+    {
+      const PeerSlot& slot = mp_.peers.slots[mp_.peers.active_slot];
+      settings_.paired = (slot.valid != 0U) ? 1U : 0U;
+      settings_.link_id = (slot.valid != 0U) ? slot.link_id : 0U;
+      if (slot.valid != 0U)
+      {
+        std::memcpy(settings_.peer_uid, slot.peer_uid, kUidSize);
+      }
+      else
+      {
+        std::memset(settings_.peer_uid, 0, kUidSize);
+      }
+    }
+  }
+
+  bool SavePeersNow()
+  {
+    bool ok = true;
+    if constexpr (PeerSlots > 1U)
+    {
+      if (mp_.peer_store != nullptr && !mp_.peer_store->SavePeers(mp_.peers))
+      {
+        ok = false;
+      }
+    }
+    if (!store_.Save(settings_))
+    {
+      ok = false;
+    }
+    return ok;
+  }
+
+  void UpdateLivePeerStatus()
+  {
+    if constexpr (PeerSlots > 1U)
+    {
+      const uint8_t bit = static_cast<uint8_t>(1U << mp_.peers.active_slot);
+      if (mp_.peers.slots[mp_.peers.active_slot].valid == 0U)
+      {
+        mp_.online_mask = static_cast<uint8_t>(mp_.online_mask & ~bit);
+        mp_.slot_rssi[mp_.peers.active_slot] = kRssiUnknown;
+        return;
+      }
+      if (host_.Active())
+      {
+        if (host_.PeerLost())
+        {
+          mp_.online_mask = static_cast<uint8_t>(mp_.online_mask & ~bit);
+          mp_.slot_rssi[mp_.peers.active_slot] = kRssiUnknown;
+        }
+        else
+        {
+          mp_.online_mask = static_cast<uint8_t>(mp_.online_mask | bit);
+          const int8_t r = RadioPeerRssi<RadioT>::Read(port_.Radio());
+          if (r != kRssiUnknown)
+          {
+            mp_.slot_rssi[mp_.peers.active_slot] = r;
+          }
+        }
+      }
+    }
+  }
+
+  void PublishSnapshot()
+  {
+    uint8_t active = 0U;
+    uint8_t valid = settings_.paired != 0U ? 1U : 0U;
+    uint8_t online = 0U;
+    if constexpr (PeerSlots > 1U)
+    {
+      active = mp_.peers.active_slot & 0x07U;
+      valid = PeerTableValidMask(mp_.peers);
+      online = mp_.online_mask;
+    }
+    const bool host_wire =
+        port_.Running() && !port_.Pairing() && host_.Active() && !host_.PeerLost() &&
+        (setting_ == RoleSetting::HOST || session_wireless_ || uart_wireless_);
+    const uint32_t role_bits = static_cast<uint32_t>(CurrentRole()) & 0x03U;
+    const uint32_t pair_bits = static_cast<uint32_t>(pair_state_) & 0x03U;
+    const uint32_t role_set_bits = static_cast<uint32_t>(setting_) & 0x03U;
+    const uint32_t packed =
+        static_cast<uint32_t>(active) | (static_cast<uint32_t>(valid) << 3) |
+        (static_cast<uint32_t>(online) << 11) | (host_wire ? (1U << 19) : 0U) |
+        (role_bits << 20) | (pair_bits << 22) | (RemoteActive() ? (1U << 24) : 0U) |
+        (role_set_bits << 25);
+    status_bits_.store(packed, std::memory_order_release);
   }
 
   void StartRadio(Rate rate, const Identity& identity)
@@ -563,7 +818,10 @@ class RadioLink
                  : override_role_ == Role::REMOTE ? RoleSetting::REMOTE
                                                   : RoleSetting::LOCAL;
     }
-    if (settings_.paired != 0U && setting_ != RoleSetting::LOCAL && !safe_mode_)
+    const bool radio_enabled =
+        settings_.paired != 0U && setting_ != RoleSetting::LOCAL && !safe_mode_;
+    InvokePeerMacHook(radio_enabled, radio_enabled ? settings_.peer_uid : nullptr);
+    if (radio_enabled)
     {
       StartRadio(settings_.rate, PairIdentity(settings_.link_id));
       port_.SetRunning(true);
@@ -574,6 +832,7 @@ class RadioLink
       port_.SetRunning(false);
     }
     remote_.Reset();
+    PublishSnapshot();
   }
 
   void ResetSessions()
@@ -724,19 +983,100 @@ class RadioLink
         }
       }
     }
-    return true;
+    const bool res = true;
+    PublishSnapshot();
+    return res;
+  }
+
+  bool SelectSlot(uint8_t slot, bool defer_nvs_save, bool from_control_forward)
+  {
+    if constexpr (PeerSlots <= 1U)
+    {
+      (void)slot;
+      (void)defer_nvs_save;
+      (void)from_control_forward;
+      return false;
+    }
+    else
+    {
+      if (slot >= PeerSlots || port_.Pairing())
+      {
+        return false;
+      }
+      const bool changed = (slot != mp_.peers.active_slot);
+      if (changed)
+      {
+        DrainUsbPipeline();
+        if (host_.Active())
+        {
+          if (host_.PeerLost())
+          {
+            host_.Abandon();
+          }
+          else
+          {
+            host_.Reset();
+          }
+        }
+        mp_.peers.active_slot = slot;
+        SyncActivePeerToSettings();
+        slot_switch_seq_.fetch_add(1U, std::memory_order_release);
+      }
+      if (defer_nvs_save)
+      {
+        if (changed)
+        {
+          mp_.peers_save_dirty = true;
+          mp_.peers_save_due_us = NowUs() + kSlotSaveDebounceUs;
+        }
+        Apply();
+        return true;
+      }
+      mp_.peers_save_dirty = false;
+      if (!SavePeersNow())
+      {
+        PublishSnapshot();
+        return false;
+      }
+      if (changed)
+      {
+        if (from_control_forward)
+        {
+          ApplyAfterAnswer();
+        }
+        else
+        {
+          Apply();
+        }
+      }
+      else
+      {
+        PublishSnapshot();
+      }
+      return true;
+    }
   }
 
   void StartPairing()
   {
+    if constexpr (PeerSlots > 1U)
+    {
+      if (mp_.peers_save_dirty)
+      {
+        mp_.peers_save_dirty = false;
+        (void)SavePeersNow();
+      }
+    }
     DrainUsbPipeline();
     remote_.FinishAnswer();
     ResetSessions();
     remote_.Reset();
     pair_state_ = PairState::RUNNING;
     port_.SetPairing(true);
+    InvokePeerMacHook(false, nullptr);
     StartRadio(Rate::kHigh, DefaultIdentity());
     pairing_.Begin();
+    PublishSnapshot();
   }
 
   void FinishPairing()
@@ -745,15 +1085,54 @@ class RadioLink
     pair_state_ = PairState::FAILED;
     if (pairing_.Done())
     {
+      const uint32_t new_link_id = LinkId(uid_, pairing_.Peer());
       Settings settings = settings_;
-      settings.paired = 1;
-      settings.link_id = LinkId(uid_, pairing_.Peer());
+      settings.paired = 1U;
+      settings.link_id = new_link_id;
       settings.rate = Rate::kHigh;
       std::memcpy(settings.peer_uid, pairing_.Peer(), kUidSize);
-      if (store_.Save(settings))
+      if constexpr (PeerSlots > 1U)
       {
-        settings_ = settings;
-        pair_state_ = PairState::DONE;
+        PeerTableData updated = mp_.peers;
+        const uint8_t target = updated.active_slot;
+        const int dup = PeerTableFindByUid(updated, pairing_.Peer());
+        if (dup >= 0 && static_cast<uint8_t>(dup) != target)
+        {
+          if (updated.slots[target].alias[0] == '\0' &&
+              updated.slots[dup].alias[0] != '\0')
+          {
+            std::memcpy(updated.slots[target].alias, updated.slots[dup].alias,
+                        kPeerAliasMax);
+          }
+          updated.slots[dup] = PeerSlot{};
+          mp_.online_mask =
+              static_cast<uint8_t>(mp_.online_mask & ~(1U << static_cast<uint8_t>(dup)));
+          mp_.slot_rssi[dup] = kRssiUnknown;
+        }
+        updated.slots[target].valid = 1U;
+        updated.slots[target].link_id = new_link_id;
+        std::memcpy(updated.slots[target].peer_uid, pairing_.Peer(), kUidSize);
+        bool saved = true;
+        if (mp_.peer_store != nullptr && !mp_.peer_store->SavePeers(updated))
+        {
+          saved = false;
+        }
+        if (saved && store_.Save(settings))
+        {
+          mp_.peers = updated;
+          settings_ = settings;
+          mp_.online_mask = static_cast<uint8_t>(mp_.online_mask | (1U << target));
+          mp_.slot_rssi[target] = RadioPeerRssi<RadioT>::Read(port_.Radio());
+          pair_state_ = PairState::DONE;
+        }
+      }
+      else
+      {
+        if (store_.Save(settings))
+        {
+          settings_ = settings;
+          pair_state_ = PairState::DONE;
+        }
       }
     }
     Apply();
@@ -839,19 +1218,80 @@ class RadioLink
       }
       case Op::kUnpair:
       {
-        Settings settings = settings_;
-        settings.paired = 0;
-        settings.link_id = 0;
-        std::memset(settings.peer_uid, 0, sizeof(settings.peer_uid));
-        return Save(resp, op, settings, cap);
+        if constexpr (PeerSlots > 1U)
+        {
+          mp_.peers_save_dirty = false;
+          const uint8_t target = mp_.peers.active_slot;
+          PeerTableData updated = mp_.peers;
+          updated.slots[target] = PeerSlot{};
+          Settings settings = settings_;
+          settings.paired = 0U;
+          settings.link_id = 0U;
+          std::memset(settings.peer_uid, 0, sizeof(settings.peer_uid));
+          if (mp_.peer_store != nullptr && !mp_.peer_store->SavePeers(updated))
+          {
+            return Reply(resp, op, Status::kError, cap);
+          }
+          if (!store_.Save(settings))
+          {
+            return Reply(resp, op, Status::kError, cap);
+          }
+          mp_.peers = updated;
+          settings_ = settings;
+          mp_.online_mask = static_cast<uint8_t>(mp_.online_mask & ~(1U << target));
+          mp_.slot_rssi[target] = kRssiUnknown;
+          ApplyAfterAnswer();
+          return Reply(resp, op, Status::kOk, cap);
+        }
+        else
+        {
+          Settings settings = settings_;
+          settings.paired = 0;
+          settings.link_id = 0;
+          std::memset(settings.peer_uid, 0, sizeof(settings.peer_uid));
+          return Save(resp, op, settings, cap);
+        }
       }
       case Op::kPair:
+      {
+        if constexpr (PeerSlots > 1U)
+        {
+          if (len >= 2U)
+          {
+            if (len > 2U || req[1] >= PeerSlots)
+            {
+              return Reply(resp, op, Status::kBadRequest, cap);
+            }
+            if (req[1] != mp_.peers.active_slot)
+            {
+              mp_.peers_save_dirty = false;
+              mp_.peers.active_slot = req[1];
+              SyncActivePeerToSettings();
+              slot_switch_seq_.fetch_add(1U, std::memory_order_release);
+              if (!SavePeersNow())
+              {
+                return Reply(resp, op, Status::kError, cap);
+              }
+            }
+          }
+        }
         RequestPairing();
         return Reply(resp, op, Status::kOk, cap);
+      }
       case Op::kStats:
         return StatsReply(resp);
       case Op::kChannel:
         return ChannelReply(req, len, resp, cap);
+      case Op::kPeers:
+        return PeersReply(req, len, resp, cap);
+      case Op::kSelectSlot:
+        return SelectSlotReply(req, len, resp, cap);
+      case Op::kSetAlias:
+        return SetAliasReply(req, len, resp, cap);
+      case Op::kClearSlot:
+        return ClearSlotReply(req, len, resp, cap);
+      case Op::kScanPeers:
+        return ScanPeersReply(req, len, resp, cap);
       case Op::kForward:
       default:
       {
@@ -942,6 +1382,286 @@ class RadioLink
     answer.lock = host_.LockedChannel();
     std::memcpy(resp, &answer, sizeof(answer));
     return sizeof(answer);
+  }
+
+  void FillSummaryAnswer(uint8_t op, PeerSummaryAnswer& answer) const
+  {
+    answer = PeerSummaryAnswer{};
+    answer.op = op;
+    answer.status = Status::kOk;
+    answer.slot_count = PeerSlots;
+    if constexpr (PeerSlots > 1U)
+    {
+      answer.active_slot = mp_.peers.active_slot;
+      answer.valid_mask = PeerTableValidMask(mp_.peers);
+      answer.online_mask = mp_.online_mask;
+      for (uint8_t i = 0U; i < kMaxPeerSlots; ++i)
+      {
+        answer.rssi[i] =
+            ((answer.online_mask & (1U << i)) != 0U) ? mp_.slot_rssi[i] : kRssiUnknown;
+      }
+    }
+  }
+
+  uint16_t PeersReply(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap)
+  {
+    if constexpr (PeerSlots <= 1U)
+    {
+      (void)req;
+      (void)len;
+      return Reply(resp, Op::kPeers, Status::kBadRequest, cap);
+    }
+    else
+    {
+      if (len == 1U)
+      {
+        PeerSummaryAnswer answer{};
+        FillSummaryAnswer(Op::kPeers, answer);
+        std::memcpy(resp, &answer, sizeof(answer));
+        return sizeof(answer);
+      }
+      if (len != 2U || req[1] >= PeerSlots)
+      {
+        return Reply(resp, Op::kPeers, Status::kBadRequest, cap);
+      }
+      const uint8_t idx = req[1];
+      const PeerSlot& slot = mp_.peers.slots[idx];
+      PeerSlotAnswer answer{};
+      answer.op = Op::kPeers;
+      answer.status = Status::kOk;
+      answer.slot = idx;
+      answer.valid = slot.valid;
+      answer.active = (idx == mp_.peers.active_slot) ? 1U : 0U;
+      answer.online =
+          (slot.valid != 0U && (mp_.online_mask & (1U << idx)) != 0U) ? 1U : 0U;
+      answer.rssi = answer.online != 0U ? mp_.slot_rssi[idx] : kRssiUnknown;
+      if (slot.valid != 0U)
+      {
+        for (int i = 0; i < 4; ++i)
+        {
+          answer.link_id[i] = static_cast<uint8_t>(slot.link_id >> (8 * i));
+        }
+        std::memcpy(answer.peer_uid, slot.peer_uid, kUidSize);
+      }
+      std::memcpy(answer.alias, slot.alias, kPeerAliasMax);
+      std::memcpy(resp, &answer, sizeof(answer));
+      return sizeof(answer);
+    }
+  }
+
+  uint16_t SelectSlotReply(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap)
+  {
+    if constexpr (PeerSlots <= 1U)
+    {
+      (void)req;
+      (void)len;
+      return Reply(resp, Op::kSelectSlot, Status::kBadRequest, cap);
+    }
+    else
+    {
+      if (len != 2U || req[1] >= PeerSlots)
+      {
+        return Reply(resp, Op::kSelectSlot, Status::kBadRequest, cap);
+      }
+      if (!SelectSlot(req[1], false, remote_.Executing()))
+      {
+        return Reply(resp, Op::kSelectSlot, Status::kError, cap);
+      }
+      if (cap >= 4U)
+      {
+        resp[0] = Op::kSelectSlot;
+        resp[1] = Status::kOk;
+        resp[2] = mp_.peers.active_slot;
+        resp[3] = mp_.peers.slots[mp_.peers.active_slot].valid;
+        return 4U;
+      }
+      return Reply(resp, Op::kSelectSlot, Status::kOk, cap);
+    }
+  }
+
+  uint16_t SetAliasReply(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap)
+  {
+    if constexpr (PeerSlots <= 1U)
+    {
+      (void)req;
+      (void)len;
+      return Reply(resp, Op::kSetAlias, Status::kBadRequest, cap);
+    }
+    else
+    {
+      if (len < 2U || req[1] >= PeerSlots ||
+          len > static_cast<uint16_t>(2U + kPeerAliasMax))
+      {
+        return Reply(resp, Op::kSetAlias, Status::kBadRequest, cap);
+      }
+      const uint8_t idx = req[1];
+      const uint16_t alias_len = static_cast<uint16_t>(len - 2U);
+      for (uint16_t i = 0U; i < alias_len; ++i)
+      {
+        if (req[2U + i] == 0U)
+        {
+          return Reply(resp, Op::kSetAlias, Status::kBadRequest, cap);
+        }
+      }
+      PeerTableData updated = mp_.peers;
+      std::memset(updated.slots[idx].alias, 0, kPeerAliasMax);
+      if (alias_len > 0U)
+      {
+        std::memcpy(updated.slots[idx].alias, req + 2U, alias_len);
+      }
+      if (mp_.peer_store != nullptr && !mp_.peer_store->SavePeers(updated))
+      {
+        return Reply(resp, Op::kSetAlias, Status::kError, cap);
+      }
+      mp_.peers = updated;
+      if (cap >= 3U)
+      {
+        resp[0] = Op::kSetAlias;
+        resp[1] = Status::kOk;
+        resp[2] = idx;
+        return 3U;
+      }
+      return Reply(resp, Op::kSetAlias, Status::kOk, cap);
+    }
+  }
+
+  uint16_t ClearSlotReply(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap)
+  {
+    if constexpr (PeerSlots <= 1U)
+    {
+      (void)req;
+      (void)len;
+      return Reply(resp, Op::kClearSlot, Status::kBadRequest, cap);
+    }
+    else
+    {
+      if (len != 2U || (req[1] >= PeerSlots && req[1] != 0xFFU))
+      {
+        return Reply(resp, Op::kClearSlot, Status::kBadRequest, cap);
+      }
+      const uint8_t target = req[1];
+      const bool active_affected = (target == 0xFFU) || (target == mp_.peers.active_slot);
+      mp_.peers_save_dirty = false;
+      PeerTableData updated = mp_.peers;
+      if (target == 0xFFU)
+      {
+        for (uint8_t i = 0U; i < PeerSlots; ++i)
+        {
+          updated.slots[i] = PeerSlot{};
+        }
+      }
+      else
+      {
+        updated.slots[target] = PeerSlot{};
+      }
+      if (mp_.peer_store != nullptr && !mp_.peer_store->SavePeers(updated))
+      {
+        return Reply(resp, Op::kClearSlot, Status::kError, cap);
+      }
+      if (active_affected)
+      {
+        Settings settings = settings_;
+        settings.paired = 0U;
+        settings.link_id = 0U;
+        std::memset(settings.peer_uid, 0, sizeof(settings.peer_uid));
+        if (!store_.Save(settings))
+        {
+          return Reply(resp, Op::kClearSlot, Status::kError, cap);
+        }
+        settings_ = settings;
+      }
+      mp_.peers = updated;
+      if (target == 0xFFU)
+      {
+        mp_.online_mask = 0U;
+        for (uint8_t i = 0U; i < PeerSlots; ++i)
+        {
+          mp_.slot_rssi[i] = kRssiUnknown;
+        }
+      }
+      else
+      {
+        mp_.online_mask = static_cast<uint8_t>(mp_.online_mask & ~(1U << target));
+        mp_.slot_rssi[target] = kRssiUnknown;
+      }
+      if (active_affected)
+      {
+        ApplyAfterAnswer();
+      }
+      else
+      {
+        PublishSnapshot();
+      }
+      if (cap >= 3U)
+      {
+        resp[0] = Op::kClearSlot;
+        resp[1] = Status::kOk;
+        resp[2] = target;
+        return 3U;
+      }
+      return Reply(resp, Op::kClearSlot, Status::kOk, cap);
+    }
+  }
+
+  uint16_t ScanPeersReply(const uint8_t* req, uint16_t len, uint8_t* resp, uint16_t cap)
+  {
+    if constexpr (PeerSlots <= 1U)
+    {
+      (void)req;
+      (void)len;
+      return Reply(resp, Op::kScanPeers, Status::kBadRequest, cap);
+    }
+    else
+    {
+      if (len > 2U)
+      {
+        return Reply(resp, Op::kScanPeers, Status::kBadRequest, cap);
+      }
+      if (remote_.Executing() || port_.Pairing())
+      {
+        return Reply(resp, Op::kScanPeers, Status::kBusy, cap);
+      }
+      const uint8_t valid_mask = PeerTableValidMask(mp_.peers);
+      const uint8_t probe_mask =
+          (len == 2U) ? static_cast<uint8_t>(req[1] & valid_mask) : valid_mask;
+      if (!safe_mode_ && probe_mask != 0U)
+      {
+        DrainUsbPipeline();
+        ResetSessions();
+        remote_.Reset();
+        port_.SetRunning(true);
+        for (uint8_t i = 0U; i < PeerSlots; ++i)
+        {
+          const uint8_t bit = static_cast<uint8_t>(1U << i);
+          if ((probe_mask & bit) == 0U)
+          {
+            continue;
+          }
+          const PeerSlot& slot = mp_.peers.slots[i];
+          InvokePeerMacHook(true, slot.peer_uid);
+          StartRadio(settings_.rate, PairIdentity(slot.link_id));
+          if (port_.PingProbe(kPeerScanPingUs))
+          {
+            mp_.online_mask = static_cast<uint8_t>(mp_.online_mask | bit);
+            mp_.slot_rssi[i] = RadioPeerRssi<RadioT>::Read(port_.Radio());
+          }
+          else
+          {
+            mp_.online_mask = static_cast<uint8_t>(mp_.online_mask & ~bit);
+            mp_.slot_rssi[i] = kRssiUnknown;
+          }
+        }
+        Apply();
+      }
+      else
+      {
+        PublishSnapshot();
+      }
+      PeerSummaryAnswer answer{};
+      FillSummaryAnswer(Op::kScanPeers, answer);
+      std::memcpy(resp, &answer, sizeof(answer));
+      return sizeof(answer);
+    }
   }
 
   void SubmitBlocking(uint32_t epoch, const uint8_t* resp, uint16_t len)
@@ -1064,6 +1784,12 @@ class RadioLink
 
   PairState pair_state_ = PairState::IDLE;
   bool pair_requested_ = false;
+  PeerMacFn peer_mac_fn_ = nullptr;
+  void* peer_mac_ctx_ = nullptr;
+  [[no_unique_address]] std::conditional_t<(PeerSlots > 1U), MultiPeerState,
+                                           EmptyMultiPeerState> mp_{};
+  std::atomic<uint32_t> status_bits_{0U};
+  std::atomic<uint32_t> slot_switch_seq_{0U};
 };
 
 }  // namespace XrDap::Radio
