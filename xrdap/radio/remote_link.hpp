@@ -533,6 +533,7 @@ class RemoteLink
         {
           answer_packet_ = 0;
           answer_index_ = answer_count_;
+          done_pending_ = false;
         }
         return true;
       }

@@ -191,6 +191,14 @@ class HostLink
       heard_peer_us_ = NowUs();
       session_.OnSent(heard_peer_us_);
     }
+    else if (force_rebuild_)
+    {
+      if (RebuildSession(true))
+      {
+        return true;
+      }
+      return false;
+    }
     else if (peer_lost_ || now - heard_peer_us_ >= kQuietUs)
     {
       using PingResult = typename RadioPort<RadioT>::PingResult;
@@ -479,8 +487,8 @@ class HostLink
       RadioT& radio = port_.Radio();
       uint8_t* const rx = port_.Rx();
 
-      // Step A: Drain RX
-      while (true)
+      // Step A: Drain RX (bounded per poll; only slot progress updates stall timer)
+      for (uint8_t rx_iter = 0U; rx_iter < 16U; ++rx_iter)
       {
         radio.Poll();
         const int n = radio.Receive(rx);
@@ -492,7 +500,6 @@ class HostLink
         {
           continue;
         }
-        progressed = true;
         now = NowUs();
         heard_peer_us_ = now;
         if (n < kHeader || rx[0] != kAnswer)
@@ -531,11 +538,13 @@ class HostLink
               }
               channels_.NoteExchange(slot.sends > 1U);
               session_.OnSent(now);
+              progressed = true;
             }
             else if (res == Reassembler::Result::INCOMPLETE)
             {
               slot.sent_us = now;
               slot.wait_us = kPacketWaitUs;
+              progressed = true;
             }
             break;
           }
@@ -802,13 +811,26 @@ class HostLink
         }
         else if (tx_err != LibXR::ErrorCode::BUSY)
         {
-          if (slot.sends > 1U)
+          // 硬件发包失败会让 RemoteLink::expected_seq_ 留在旧序号；失败当前未完成窗口并
+          // 强制下次重建会话旋转 session_id，避免序号永久失步。
+          peer_lost_ = true;
+          force_rebuild_ = true;
+          for (uint8_t k = 0U; k < pipe_count_; ++k)
           {
-            stats_.retries += slot.sends - 1U;
+            PipeSlot& s = slots_[(pipe_head_ + k) % WindowSize];
+            if (s.state == PipeSlot::State::DONE)
+            {
+              continue;
+            }
+            if (s.sends > 1U)
+            {
+              stats_.retries += s.sends - 1U;
+            }
+            ++stats_.failures;
+            s.resp_len = Fail(s.req, s.resp, sizeof(s.resp));
+            s.state = PipeSlot::State::DONE;
           }
-          ++stats_.failures;
-          slot.resp_len = Fail(slot.req, slot.resp, sizeof(slot.resp));
-          slot.state = PipeSlot::State::DONE;
+          channels_.NoteExchange(true);
           progressed = true;
         }
         break;
@@ -844,7 +866,8 @@ class HostLink
       while (pipe_count_ > 0U)
       {
         const uint32_t now = NowUs();
-        if (PollPipeline(now, submit_fn, ctx))
+        const bool overall_stalled = (now - drain_begin_us >= overall_limit_us);
+        if (!overall_stalled && PollPipeline(now, submit_fn, ctx))
         {
           stall_start_us = now;
           continue;
@@ -854,26 +877,37 @@ class HostLink
             (head_state == PipeSlot::State::DONE ||
              head_state == PipeSlot::State::PENDING_TX) &&
             (now - stall_start_us >= RadioPort<RadioT>::kTransmitBusyTimeoutUs);
-        const bool overall_stalled = (now - drain_begin_us >= overall_limit_us);
         if (head_stalled || overall_stalled)
         {
+          bool usb_blocked = false;
+          bool dropped_non_done = false;
           for (uint8_t off = 0U; off < pipe_count_; ++off)
           {
             PipeSlot& s = slots_[(pipe_head_ + off) % WindowSize];
             if (s.state != PipeSlot::State::DONE)
             {
+              dropped_non_done = true;
               ++stats_.failures;
               s.resp_len = Fail(s.req, s.resp, sizeof(s.resp));
             }
-            if (submit_fn != nullptr)
+            if (!usb_blocked && submit_fn != nullptr)
             {
-              (void)submit_fn(ctx, s.epoch, s.resp, s.resp_len);
+              if (!submit_fn(ctx, s.epoch, s.resp, s.resp_len))
+              {
+                // 保持严格 USB FIFO：队头提交失败后不得跳过继续提交后续应答。
+                usb_blocked = true;
+              }
             }
             s.state = PipeSlot::State::FREE;
           }
           pipe_head_ = 0U;
           pipe_tail_ = 0U;
           pipe_count_ = 0U;
+          if (dropped_non_done)
+          {
+            peer_lost_ = true;
+            force_rebuild_ = true;
+          }
           break;
         }
       }
@@ -892,6 +926,7 @@ class HostLink
     pipe_tail_ = 0U;
     pipe_count_ = 0U;
     peer_lost_ = false;
+    force_rebuild_ = false;
     renew_support_ = RenewSupport::UNKNOWN;
     uart_confirmed_ = false;
     uart_probe_pending_ = false;
@@ -919,6 +954,7 @@ class HostLink
     pipe_tail_ = 0U;
     pipe_count_ = 0U;
     peer_lost_ = false;
+    force_rebuild_ = false;
     dap_since_uart_ = 0U;
     renew_support_ = RenewSupport::UNKNOWN;
     uart_confirmed_ = false;
@@ -936,6 +972,7 @@ class HostLink
   /// answered, so no PING goes out.
   void Abandon()
   {
+    force_rebuild_ = false;
     renew_support_ = RenewSupport::UNKNOWN;
     uart_confirmed_ = false;
     uart_probe_pending_ = false;
@@ -1248,7 +1285,7 @@ class HostLink
     return PingResult::TIMEOUT;
   }
 
-  bool RebuildSession()
+  bool RebuildSession(bool try_current_channel_first = false)
   {
     const bool reconfirm_uart = uart_confirmed_;
     peer_lost_ = true;
@@ -1262,7 +1299,10 @@ class HostLink
       uart_->ResetSession();
     }
     session_.Rotate();
-    if (!channels_.Rendezvous())
+    const bool on_channel_rebuilt = try_current_channel_first && port_.Running() &&
+                                    port_.Channel() != kControlChannel &&
+                                    port_.Ping(session_.Session(), port_.kPingBudgetUs);
+    if (!on_channel_rebuilt && !channels_.Rendezvous())
     {
       return false;
     }
@@ -1273,6 +1313,7 @@ class HostLink
     {
       (void)ConfirmUartSubchannel();
     }
+    force_rebuild_ = false;
     return true;
   }
 
@@ -1395,6 +1436,7 @@ class HostLink
   HostSession session_;
   ChannelPicker<RadioT> channels_;
   bool peer_lost_ = false;
+  bool force_rebuild_ = false;
   uint32_t heard_peer_us_ = 0;
   uint32_t swd_hz_ = kDefaultSwdHz;
   Stats stats_;

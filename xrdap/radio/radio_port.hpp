@@ -67,20 +67,23 @@ class RadioPort
     return radio_.Start(params_) == LibXR::ErrorCode::OK;
   }
 
-  void TuneTo(uint8_t channel)
+  bool TuneTo(uint8_t channel)
   {
     if (channel == channel_)
     {
-      return;
+      return true;
     }
     if (!running_ && !pairing_)
     {
       channel_ = channel;  // 射频没在用，下次启动在 F / radio off; it starts on F
-      return;
+      return true;
     }
-    FinishSending();
-    (void)radio_.Tune(ChannelHz(channel));
+    if (!FinishSending() || radio_.Tune(ChannelHz(channel)) != LibXR::ErrorCode::OK)
+    {
+      return false;
+    }
     channel_ = channel;
+    return true;
   }
 
   /// 发出一包：上一包还在发射时等待（带单调超时上限以防卡死），成功返回 true / Send one

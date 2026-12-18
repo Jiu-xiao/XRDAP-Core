@@ -10,9 +10,9 @@
 //   uint8_t / uint16_t MaxPayload() const
 //       当前速率下一包的最大字节数，至少 kMinPayload。只取决于速率，一对探针上相同。
 //   LibXR::ErrorCode Send(const uint8_t* data, uint8_t / uint16_t size)
-//       开始发一包就返回，size 为 1 到 MaxPayload()。只有上一包还在发射时返回 BUSY，这个
-//       状态不靠 Poll() 也会结束；其他返回值都表示这一包已被收下。紧接着发的包之间不回
-//       接收。
+//       开始发一包就返回，size 为 1 到 MaxPayload()。上一包还在发射时返回 BUSY，这个
+//       状态不靠 Poll() 也会结束；OK 表示这一包已被收下；其他错误码（如 FAILED）表示
+//       当前无法入队，调用方不应视为成功发送。紧接着发的包之间不回接收。
 //   bool Sending() const
 //       Send() 收下一包后为 true，驱动知道发射结束时变为 false：可以在结束时立刻变，最晚
 //       在结束之后的下一次 Poll() 或 Send() 里变。
@@ -43,10 +43,11 @@
 //       Largest packet at the current rate, at least kMinPayload. It depends on the rate
 //       only and is the same on both probes of a pair.
 //   LibXR::ErrorCode Send(const uint8_t* data, uint8_t / uint16_t size)
-//       Start sending one packet and return; size is 1 to MaxPayload(). BUSY only while
-//       the previous packet is on air, and that ends without Poll(); any other result
-//       means the packet was taken. Packets sent right after each other do not return
-//       to receive in between.
+//       Start sending one packet and return; size is 1 to MaxPayload(). BUSY while the
+//       previous packet is on air, and that ends without Poll(); OK means the packet was
+//       accepted; any other error code (e.g. FAILED) indicates queueing failed and must
+//       not be treated as transmitted. Packets sent right after each other do not
+//       return to receive in between.
 //   bool Sending() const
 //       True once Send() has taken a packet, false once the driver knows the transmission
 //       is over: right at its end, or at the latest in the next Poll() or Send() after

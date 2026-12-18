@@ -898,3 +898,326 @@ TEST(radio_multi_peer_court_r2_boundary_fixes)
     CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 3U);
   }
 }
+
+// Court R4->R5 确定性故障注入测试：
+// 1) 握手后 PENDING_TX 卡死 + 持续杂散 RX 无法绕过 DrainPipeline 总体上限；
+// 2) DrainPipeline 超时严守 USB FIFO（队头提交 false 时禁止跳过提交后续槽）；
+// 3) PollPipeline Send FAILED 后 force_rebuild_ 重建会话消除 Remote expected_seq 失步；
+// 4) RemoteLink Send FAILED 不误调用 DeferUntilAnswered 回调，FinishAnswer
+// 真队列有界退出； 5) TuneTo 失败不更新逻辑信道；远端活跃期间 SetUsbHostAttached
+// 延迟重应用前快照一致。
+TEST(radio_multi_peer_court_r4_fault_injection)
+{
+  VirtualClock::StartBeforeWrap(VirtualClock::kLeadUs);
+
+  struct FaultRadio : public FakeRadio
+  {
+    using FakeRadio::FakeRadio;
+
+    LibXR::ErrorCode Send(const uint8_t* data, uint8_t size)
+    {
+      if (force_send_fail)
+      {
+        return LibXR::ErrorCode::FAILED;
+      }
+      if (force_send_busy)
+      {
+        VirtualClock::Advance(10'000U);
+        return LibXR::ErrorCode::BUSY;
+      }
+      return FakeRadio::Send(data, size);
+    }
+
+    bool Sending() const { return force_sending || FakeRadio::Sending(); }
+
+    void Poll()
+    {
+      if (force_sending || inject_stray_rx)
+      {
+        VirtualClock::Advance(20'000U);
+      }
+      FakeRadio::Poll();
+    }
+
+    int Receive(uint8_t* out)
+    {
+      const int n = FakeRadio::Receive(out);
+      if (n != 0)
+      {
+        return n;
+      }
+      if (inject_stray_rx && out != nullptr)
+      {
+        out[0] = 0x7EU;  // 杂散无关包
+        out[1] = 0U;
+        out[2] = 0U;
+        out[3] = 0U;
+        return 4;
+      }
+      return 0;
+    }
+
+    LibXR::ErrorCode Tune(uint32_t frequency_hz)
+    {
+      if (force_tune_fail)
+      {
+        return LibXR::ErrorCode::FAILED;
+      }
+      return FakeRadio::Tune(frequency_hz);
+    }
+
+    bool force_send_fail = false;
+    bool force_send_busy = false;
+    bool force_sending = false;
+    bool inject_stray_rx = false;
+    bool force_tune_fail = false;
+  };
+
+  // Case 1 & 2 & 3: Host/Remote 真配对建链下的硬发送失败恢复 + PENDING_TX 卡死杂包不绕过
+  // + FIFO 提交顺序保护 + TuneTo 失败保真。
+  {
+    Air air;
+    FaultRadio r_host(air);
+    FaultRadio r_rem(air);
+    FakeExec e_host, e_rem;
+    auto no_fwd = [](void*, Transport, const uint8_t*, uint16_t, uint8_t*, uint16_t,
+                     uint16_t&) -> bool { return false; };
+    e_rem.SetForwarder(no_fwd, nullptr);
+    Settings hs{}, rs{};
+    const uint8_t uid_h[kUidSize] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    const uint8_t uid_r[kUidSize] = {2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+    hs.paired = 1U;
+    hs.link_id = LinkId(uid_h, uid_r);
+    std::memcpy(hs.peer_uid, uid_r, kUidSize);
+    rs.paired = 1U;
+    rs.link_id = hs.link_id;
+    std::memcpy(rs.peer_uid, uid_h, kUidSize);
+
+    RadioPort<FaultRadio> port_h(r_host);
+    RadioPort<FaultRadio> port_r(r_rem);
+    HostLink<FaultRadio, 4> host(port_h, hs);
+    RemoteLink<FaultRadio, FakeExec, 4> rem(port_r, e_rem, nullptr, nullptr);
+    port_h.Start(Rate::kHigh, PairIdentity(hs.link_id));
+    port_h.SetRunning(true);
+    port_r.Start(Rate::kHigh, PairIdentity(rs.link_id));
+    port_r.SetRunning(true);
+    r_host.noise = QuietAt(140);
+    r_host.on_poll = [&]() { rem.Serve(); };
+
+    // TuneTo 失败不得改写 port_h.Channel()。
+    const uint8_t ch_before = port_h.Channel();
+    r_host.force_tune_fail = true;
+    CHECK(!port_h.TuneTo(40U));
+    CHECK_EQ(port_h.Channel(), ch_before);
+    r_host.force_tune_fail = false;
+
+    // 正常握手并执行第一条命令。
+    const auto conn = Command(Byte(DapCmd::CONNECT), 2);
+    uint8_t resp[64]{};
+    uint16_t out = 0U;
+    CHECK(host.Forward(conn.data(), static_cast<uint16_t>(conn.size()), resp,
+                       sizeof(resp), out, false));
+    CHECK_EQ(e_rem.executed, 1U);
+
+    // Case 3: 会话中异步 PollPipeline 发送硬失败 -> 不产生 expected_seq 断裂，下一条自动
+    // 重建会话并成功执行！
+    struct PipeCap
+    {
+      uint32_t epochs[8]{};
+      uint8_t count = 0U;
+      bool allow = true;
+    } cap{};
+    auto cap_sub = [](void* c, uint32_t ep, const uint8_t*, uint16_t) -> bool
+    {
+      auto* p = static_cast<PipeCap*>(c);
+      if (!p->allow)
+      {
+        return false;
+      }
+      if (p->count < 8U)
+      {
+        p->epochs[p->count++] = ep;
+      }
+      return true;
+    };
+    const auto cmd1 = Command(Byte(DapCmd::INFO), 1);
+    const auto cmd2 = Command(Byte(DapCmd::TRANSFER), 3);
+    CHECK(host.EnqueueAsync(cmd1.data(), static_cast<uint16_t>(cmd1.size()), 1U, cap_sub,
+                            &cap));
+    CHECK(host.EnqueueAsync(cmd2.data(), static_cast<uint16_t>(cmd2.size()), 2U, cap_sub,
+                            &cap));
+    r_host.force_send_fail = true;
+    CHECK(host.PollPipeline(NowUs(), cap_sub, &cap));
+    r_host.force_send_fail = false;
+    (void)host.PollPipeline(NowUs(), cap_sub, &cap);
+    CHECK_EQ(host.InFlight(), 0U);
+    CHECK_EQ(cap.count, 2U);
+    CHECK(host.Forward(cmd1.data(), static_cast<uint16_t>(cmd1.size()), resp,
+                       sizeof(resp), out, false));
+    CHECK(resp[0] == cmd1[0] && out == cmd1.size());
+    CHECK_EQ(e_rem.executed, 2U);
+
+    // Case 1 & 2: 握手完成后队列里两条 PENDING_TX，注入发送 BUSY 卡死 + 持续杂包 RX +
+    // submit 拒绝（模拟 USB 满）：DrainPipeline 必须有界退出，且 FIFO 队头失败后绝对不能
+    // 跳过提交第二条。
+    cap.count = 0U;
+    cap.allow = true;
+    CHECK(host.EnqueueAsync(cmd1.data(), static_cast<uint16_t>(cmd1.size()), 10U, cap_sub,
+                            &cap));
+    CHECK(host.EnqueueAsync(cmd2.data(), static_cast<uint16_t>(cmd2.size()), 11U, cap_sub,
+                            &cap));
+    r_host.force_send_busy = true;
+    r_host.inject_stray_rx = true;
+    struct FifoCheck
+    {
+      bool called_11 = false;
+      bool allow_10 = false;
+    } fc{};
+    auto fifo_sub = [](void* c, uint32_t ep, const uint8_t*, uint16_t) -> bool
+    {
+      auto* f = static_cast<FifoCheck*>(c);
+      if (ep == 10U)
+      {
+        return f->allow_10;
+      }
+      if (ep == 11U)
+      {
+        f->called_11 = true;
+      }
+      return true;
+    };
+    const uint32_t t_drain0 = NowUs();
+    host.DrainPipeline(fifo_sub, &fc);
+    CHECK_EQ(host.InFlight(), 0U);
+    CHECK(!fc.called_11);
+    CHECK(NowUs() - t_drain0 <= 2'000'000U);
+
+    // 恢复故障后下一条仍能经 force_rebuild_ 重建成功。
+    r_host.force_send_busy = false;
+    r_host.inject_stray_rx = false;
+    CHECK(host.Forward(cmd2.data(), static_cast<uint16_t>(cmd2.size()), resp,
+                       sizeof(resp), out, false));
+    CHECK_EQ(e_rem.executed, 3U);
+  }
+
+  // Case 4: RemoteLink 真多分片应答队列在 Send FAILED 时不调用 DeferUntilAnswered 回调，
+  // 且在 force_sending 卡死下 FinishAnswer 有界退出。
+  {
+    Air air;
+    FaultRadio r_a(air), r_b(air);
+    FakeExec e_rem;
+    auto no_fwd = [](void*, Transport, const uint8_t*, uint16_t, uint8_t*, uint16_t,
+                     uint16_t&) -> bool { return false; };
+    e_rem.SetForwarder(no_fwd, nullptr);
+    bool answer_done_called = false;
+    RadioPort<FaultRadio> port_r(r_a);
+    port_r.Start(Rate::kHigh, DefaultIdentity());
+    port_r.SetRunning(true);
+    auto on_done = [](void* ctx) { *static_cast<bool*>(ctx) = true; };
+    RemoteLink<FaultRadio, FakeExec, 4> rem(port_r, e_rem, on_done, &answer_done_called);
+
+    // 先开启租约会话，再让 Send FAILED：DeferUntilAnswered 不应触发。
+    uint8_t ping[16]{};
+    const uint16_t ping_n = BuildPing(kPing, 1U, 7U, ping, false);
+    std::vector<uint8_t> long_cmd(300U, 0xA5U);
+    long_cmd[0] = Byte(DapCmd::INFO);
+    const Radio::Identity def_id = DefaultIdentity();
+    LinkParams lp{};
+    lp.rate = Rate::kHigh;
+    lp.frequency_hz = ChannelHz(kControlChannel);
+    lp.crc_seed = def_id.crc_seed;
+    std::memcpy(lp.address, def_id.address, sizeof(lp.address));
+    r_b.Start(lp);
+    // 直接注入合法 PING 与两片长命令到 r_a 接收队列，并用 DeferUntilAnswered
+    // 测试失败清理。
+    r_b.Send(ping, static_cast<uint8_t>(ping_n));
+    VirtualClock::Advance(10'000U);
+    rem.Serve();
+
+    rem.DeferUntilAnswered();
+    r_a.force_send_fail = true;
+    uint8_t tmp[255]{};
+    const uint8_t frag0 =
+        BuildFragment(kCommand, 1U, long_cmd.data(),
+                      static_cast<uint16_t>(long_cmd.size()), port_r.Fragment(), 0U, tmp);
+    r_b.Send(tmp, frag0);
+    VirtualClock::Advance(10'000U);
+    const uint8_t frag1 =
+        BuildFragment(kCommand, 1U, long_cmd.data(),
+                      static_cast<uint16_t>(long_cmd.size()), port_r.Fragment(), 1U, tmp);
+    r_b.Send(tmp, frag1);
+    VirtualClock::Advance(10'000U);
+    rem.Serve();
+    rem.Serve();
+    CHECK(!answer_done_called);
+
+    // 再排队真实分片应答 + force_sending 卡死，FinishAnswer 有界退出并复位 Answering()。
+    r_a.force_send_fail = false;
+    r_a.force_sending = true;
+    (void)BuildFragment(kCommand, 2U, long_cmd.data(),
+                        static_cast<uint16_t>(long_cmd.size()), port_r.Fragment(), 0U,
+                        tmp);
+    r_b.Send(tmp, frag0);
+    VirtualClock::Advance(10'000U);
+    (void)BuildFragment(kCommand, 2U, long_cmd.data(),
+                        static_cast<uint16_t>(long_cmd.size()), port_r.Fragment(), 1U,
+                        tmp);
+    r_b.Send(tmp, frag1);
+    VirtualClock::Advance(10'000U);
+    rem.Serve();
+    CHECK(rem.Answering());
+    rem.FinishAnswer();
+    CHECK(!rem.Answering());
+  }
+
+  // Case 5: 远端会话活跃时 SetUsbHostAttached(true) 触发延迟重应用：期间快照与实际运行态
+  // 一致，远端断开后自动切回。
+  {
+    Air air;
+    RssiFakeRadio r_dut(air);
+    FakeRadio r_pc(air);
+    FakeExec e_dut, e_pc;
+    MemPeerStore store_dut;
+    FakeStore store_pc;
+
+    const uint8_t uid_dut[kUidSize] = {0x10, 0x17, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0};
+    const uint8_t uid_pc[kUidSize] = {0x20, 0x27, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1};
+    const uint32_t lid = LinkId(uid_dut, uid_pc);
+
+    MultiLink dut(r_dut, e_dut, store_dut, uid_dut);
+    LegacyLink pc(r_pc, e_pc, store_pc, uid_pc);
+    r_pc.on_poll = [&]() { (void)dut.Service(); };
+
+    PeerTableData table{};
+    table.active_slot = 2U;
+    table.slots[1].valid = 1U;
+    table.slots[1].link_id = lid;
+    std::memcpy(table.slots[1].peer_uid, uid_pc, kUidSize);
+    Settings s{};
+    dut.BeginWithPeers(s, table, store_dut, false);
+    dut.SetUsbHostAttached(false);
+
+    Settings spc{};
+    spc.paired = 1U;
+    spc.link_id = lid;
+    std::memcpy(spc.peer_uid, uid_dut, kUidSize);
+    pc.Begin(spc, false);
+
+    r_pc.noise = QuietAt(140);
+    CHECK(e_pc.Usb(Command(Byte(DapCmd::CONNECT), 2)) ==
+          Expected(Command(Byte(DapCmd::CONNECT), 2)));
+    CHECK(dut.RemoteActive());
+
+    dut.SetUsbHostAttached(true);
+    const auto deferred_snap = dut.ReadStatusSnapshot();
+    CHECK(deferred_snap.pure_remote_mode);
+    CHECK(deferred_snap.effective_valid);
+
+    (void)e_pc.Usb(Command(Byte(DapCmd::DISCONNECT), 1));
+    (void)dut.Service();
+    const auto flushed_snap = dut.ReadStatusSnapshot();
+    CHECK(!flushed_snap.pure_remote_mode);
+    CHECK(!flushed_snap.effective_valid);
+    CHECK(!dut.Running());
+  }
+}

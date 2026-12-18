@@ -102,6 +102,8 @@ struct MultiPeerState
 
   bool usb_host_attached = true;
   bool usb_reapply_pending = false;
+  uint8_t running_radio_slot = 0U;
+  bool running_pure_remote = false;
   uint32_t slot_table_gen = 0U;
   uint8_t pair_target_slot = 0U;
 
@@ -1141,7 +1143,8 @@ class RadioLink
   {
     if constexpr (PeerSlots > 1U)
     {
-      const uint8_t eff_slot = EffectiveRadioSlot();
+      const uint8_t eff_slot =
+          mp_.usb_reapply_pending ? mp_.running_radio_slot : EffectiveRadioSlot();
       const uint8_t bit = static_cast<uint8_t>(1U << eff_slot);
       if (mp_.peers.slots[eff_slot].valid == 0U)
       {
@@ -1180,9 +1183,12 @@ class RadioLink
       active = mp_.peers.active_slot & 0x07U;
       valid = PeerTableValidMask(mp_.peers);
       online = mp_.online_mask;
-      const uint8_t eff_slot = EffectiveRadioSlot();
+      const uint8_t eff_slot =
+          mp_.usb_reapply_pending ? mp_.running_radio_slot : EffectiveRadioSlot();
       const bool eff_valid = mp_.peers.slots[eff_slot].valid != 0U;
-      ui_packed = (IsPureRemoteMode() ? 1U : 0U) | (eff_valid ? (1U << 1) : 0U) |
+      const bool pure_remote =
+          mp_.usb_reapply_pending ? mp_.running_pure_remote : IsPureRemoteMode();
+      ui_packed = (pure_remote ? 1U : 0U) | (eff_valid ? (1U << 1) : 0U) |
                   ((static_cast<uint32_t>(mp_.gesture_stage) & 0x03U) << 2) |
                   (mp_.gesture_slot_valid ? (1U << 4) : 0U) |
                   (mp_.clear_feedback_cleared ? (1U << 5) : 0U) |
@@ -1234,6 +1240,8 @@ class RadioLink
     {
       SyncActivePeerToSettings();
       mp_.usb_reapply_pending = false;
+      mp_.running_radio_slot = EffectiveRadioSlot();
+      mp_.running_pure_remote = IsPureRemoteMode();
     }
     const bool radio_enabled =
         settings_.paired != 0U && setting_ != RoleSetting::LOCAL && !safe_mode_;
@@ -1625,8 +1633,8 @@ class RadioLink
     {
       port_.SetPairing(false);
       pair_state_ = PairState::FAILED;
-      EndPairingEpoch();
       Apply();
+      EndPairingEpoch();
       return;
     }
     pair_state_ = PairState::RUNNING;
