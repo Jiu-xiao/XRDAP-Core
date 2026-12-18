@@ -46,23 +46,25 @@ class RadioPort
     extra_rx_ctx_ = ctx;
   }
 
-  /// 按速率和身份启动，在控制信道上 / Start with this rate and identity, on the control
-  /// channel.
-  void Start(Rate rate, const Identity& identity)
+  /// 按速率和身份启动，在控制信道上；成功返回 true / Start with this rate and
+  /// identity on the control channel; true on success.
+  bool Start(Rate rate, const Identity& identity)
   {
     params_.rate = rate;
     params_.frequency_hz = ChannelHz(kControlChannel);
     params_.crc_seed = identity.crc_seed;
     std::memcpy(params_.address, identity.address, sizeof(params_.address));
-    (void)radio_.Start(params_);
+    const bool ok = radio_.Start(params_) == LibXR::ErrorCode::OK;
     channel_ = kControlChannel;
+    return ok;
   }
 
-  /// 复位射频，留在当前信道 / Reset the radio and stay on the current channel.
-  void Restart()
+  /// 复位射频，留在当前信道；成功返回 true / Reset the radio and stay on the current
+  /// channel; true on success.
+  bool Restart()
   {
     params_.frequency_hz = ChannelHz(channel_);
-    (void)radio_.Start(params_);
+    return radio_.Start(params_) == LibXR::ErrorCode::OK;
   }
 
   void TuneTo(uint8_t channel)
@@ -81,14 +83,24 @@ class RadioPort
     channel_ = channel;
   }
 
-  /// 发出一包：上一包还在发射时等它发完，新包紧接着发，中间不回接收 / Send one packet:
-  /// wait while the previous one is on air, then send right after it without receiving in
-  /// between.
+  /// 发出一包：上一包还在发射时等待（带单调超时上限以防卡死），新包紧接着发 / Send one
+  /// packet: wait while the previous one is on air (bounded by `kTransmitBusyTimeoutUs`),
+  /// polling the radio so recovery timers can advance.
+  static constexpr uint32_t kTransmitBusyTimeoutUs = 100'000U;
   void Transmit(const uint8_t* packet, uint16_t size)
   {
-    while (radio_.Send(packet, static_cast<decltype(radio_.MaxPayload())>(size)) ==
-           LibXR::ErrorCode::BUSY)
+    const auto payload_len = static_cast<decltype(radio_.MaxPayload())>(size);
+    if (radio_.Send(packet, payload_len) != LibXR::ErrorCode::BUSY)
     {
+      return;
+    }
+    const uint32_t deadline = NowUs() + kTransmitBusyTimeoutUs;
+    while (radio_.Send(packet, payload_len) == LibXR::ErrorCode::BUSY)
+    {
+      if (static_cast<int32_t>(NowUs() - deadline) >= 0)
+      {
+        break;
+      }
     }
   }
 

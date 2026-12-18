@@ -54,6 +54,15 @@ class PeerStore
   /// 保存 8 槽配对表与当前活动槽位 / Persist the 8-slot table and active slot index.
   virtual bool SavePeers(const PeerTableData& table) = 0;
 
+  /// @brief 同一次事务原子保存 8 槽配对表与通用 Settings（多键 NVS 后端应重写为单次
+  ///        commit，默认退化为顺序保存）/ Atomically persist both `table` and `settings`
+  ///        (NVS backends should override with a single commit).
+  virtual bool SavePeersAndSettings(const PeerTableData& table, const Settings& settings,
+                                    Store& settings_store)
+  {
+    return SavePeers(table) && settings_store.Save(settings);
+  }
+
  protected:
   ~PeerStore() = default;
 };
@@ -136,6 +145,20 @@ inline PeerTableData MigrateLegacyPeer(const Settings& legacy)
     std::memcpy(slot0.peer_uid, legacy.peer_uid, kUidSize);
   }
   return table;
+}
+
+/// 返回编号最小的有效槽位索引，全表为空时返回 -1 / Return the lowest-indexed occupied
+/// slot, or -1 if all slots are empty.
+inline int PeerTableFirstValidSlot(const PeerTableData& table)
+{
+  for (uint8_t i = 0U; i < kMaxPeerSlots; ++i)
+  {
+    if (table.slots[i].valid != 0U)
+    {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
 }
 
 }  // namespace XrDap::Radio

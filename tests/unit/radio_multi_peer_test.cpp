@@ -35,8 +35,27 @@ class MemPeerStore final : public Store, public PeerStore
 
   bool SavePeers(const PeerTableData& p) override
   {
+    if (fail_save)
+    {
+      return false;
+    }
     peers = p;
     ++peer_saves;
+    return true;
+  }
+
+  bool SavePeersAndSettings(const PeerTableData& p, const Settings& s,
+                            Store& settings_store) override
+  {
+    if (fail_save)
+    {
+      return false;
+    }
+    (void)settings_store;
+    peers = p;
+    settings = s;
+    ++peer_saves;
+    ++settings_saves;
     return true;
   }
 
@@ -44,6 +63,7 @@ class MemPeerStore final : public Store, public PeerStore
   PeerTableData peers{};
   uint32_t settings_saves = 0;
   uint32_t peer_saves = 0;
+  bool fail_save = false;
 };
 
 using MultiLink = RadioLink<RssiFakeRadio, FakeExec, 4, kUartMaxChunk, kMaxPeerSlots>;
@@ -363,4 +383,232 @@ TEST(radio_multi_peer_scan_is_non_destructive_and_reports_rssi)
   std::memcpy(&summary, ans.data(), sizeof(summary));
   CHECK_EQ(summary.online_mask, uint8_t((1U << 1) | (1U << 4)));
   CHECK_EQ(summary.rssi[4], static_cast<int8_t>(-52));
+}
+
+// Court P1/P2/P3 修复验证：0x25 活动会话忙拒绝、原子保存失败回滚、配对中不排队、
+// 小缓冲区应答校验、以及 RadioPort::Transmit BUSY 超时不卡死。
+TEST(radio_multi_peer_court_guards_and_atomic_save)
+{
+  VirtualClock::StartBeforeWrap(VirtualClock::kLeadUs);
+  Air air;
+  RssiFakeRadio r_host(air);
+  FakeRadio r_rem1(air);
+  FakeExec e_host, e_rem1;
+  MemPeerStore store_host;
+  FakeStore store_rem1;
+
+  const uint8_t uid_host[kUidSize] = {0x10, 0x13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0};
+  const uint8_t uid_rem1[kUidSize] = {0x20, 0x23, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1};
+  const uint32_t lid1 = LinkId(uid_host, uid_rem1);
+
+  MultiLink host(r_host, e_host, store_host, uid_host);
+  LegacyLink rem1(r_rem1, e_rem1, store_rem1, uid_rem1);
+  r_host.on_poll = [&]() { (void)rem1.Service(); };
+
+  PeerTableData table{};
+  table.active_slot = 0U;
+  table.slots[0].valid = 1U;
+  table.slots[0].link_id = lid1;
+  std::memcpy(table.slots[0].peer_uid, uid_rem1, kUidSize);
+  Settings s_host{};
+  host.BeginWithPeers(s_host, table, store_host, false);
+
+  Settings s_rem1{};
+  s_rem1.paired = 1U;
+  s_rem1.link_id = lid1;
+  std::memcpy(s_rem1.peer_uid, uid_rem1, kUidSize);
+  rem1.Begin(s_rem1, false);
+
+  // P3：cap = 14 B 足够 0x21 摘要，但不足 0x11 StatsAnswer。
+  uint8_t small_resp[sizeof(PeerSummaryAnswer)]{};
+  uint16_t small_out = 0U;
+  const uint8_t req_peers[1] = {Op::kPeers};
+  CHECK(host.HandleControl(req_peers, 1U, small_resp, sizeof(small_resp), small_out));
+  CHECK_EQ(small_out, sizeof(PeerSummaryAnswer));
+  CHECK_EQ(small_resp[1], Status::kOk);
+  const uint8_t req_stats[1] = {Op::kStats};
+  CHECK(host.HandleControl(req_stats, 1U, small_resp, sizeof(small_resp), small_out));
+  CHECK_EQ(small_out, 2U);
+  CHECK_EQ(small_resp[1], Status::kBadRequest);
+
+  // P1-1：本机 Host 会话或 UART 活跃时，0x25 返回 kBusy 且不断开现有连接。
+  r_host.noise = QuietAt(140);
+  const auto cmd_conn = Command(Byte(DapCmd::CONNECT), 2);
+  CHECK(e_host.Usb(cmd_conn) == Expected(cmd_conn));
+  std::vector<uint8_t> ans;
+  CHECK_EQ(MultiControl(host, {Op::kScanPeers}, &ans), Status::kBusy);
+  CHECK(rem1.RemoteActive());
+  (void)e_host.Usb(Command(Byte(DapCmd::DISCONNECT), 1));
+
+  struct NullUartPort final : public UartPort
+  {
+    uint16_t ReadTx(uint8_t*, uint16_t) override { return 0U; }
+    uint16_t WriteRx(const uint8_t*, uint16_t len) override { return len; }
+    uint16_t AvailableRxSpace() const override { return 1024U; }
+    uint8_t ApplyConfig(const UartLineConfig& cfg, uint32_t& applied_baud) override
+    {
+      applied_baud = cfg.baud;
+      return Control::kStatusOk;
+    }
+    bool HasTxData() const override { return false; }
+  } null_uart;
+  host.SetUartPort(&null_uart);
+  host.SetUartActive(true);
+  CHECK_EQ(MultiControl(host, {Op::kScanPeers}, &ans), Status::kBusy);
+  host.SetUartActive(false);
+  host.SetUartPort(nullptr);
+
+  // P1-2：持久化失败时不修改 RAM 中 active_slot 与 valid_mask。
+  store_host.fail_save = true;
+  CHECK_EQ(MultiControl(host, {Op::kSelectSlot, 2U}, &ans), Status::kError);
+  CHECK_EQ(host.ReadStatusSnapshot().active_slot, 0U);
+  CHECK_EQ(MultiControl(host, {Op::kClearSlot, 0U}, &ans), Status::kError);
+  CHECK_EQ(host.ReadStatusSnapshot().valid_mask, 1U);
+  store_host.fail_save = false;
+
+  // P1-3：配对进行中再次调用 RequestPairing / OnButtonEvent 被忽略，不排队二轮。
+  host.RequestPairing();
+  (void)host.Service();
+  CHECK(host.PairingActive());
+  host.RequestPairing();
+  host.OnButtonEvent(ButtonEventKind::kPress);
+  host.OnButtonEvent(ButtonEventKind::kHold3s);
+  host.OnButtonEvent(ButtonEventKind::kRelease, 3500U);
+  VirtualClock::Advance(11'000'000U);
+  (void)host.Service();
+  CHECK(!host.PairingActive());
+
+  // P2：RadioPort::Transmit 在永远 BUSY 时按 100 ms 上限退出而不死锁。
+  struct AlwaysBusyRadio
+  {
+    LibXR::ErrorCode Start(const LinkParams&) { return LibXR::ErrorCode::OK; }
+    LibXR::ErrorCode Tune(uint32_t) { return LibXR::ErrorCode::OK; }
+    uint16_t MaxPayload() const { return 255U; }
+    LibXR::ErrorCode Send(const uint8_t*, uint16_t)
+    {
+      ++sends;
+      VirtualClock::Advance(1000U);
+      return LibXR::ErrorCode::BUSY;
+    }
+    bool Sending() const { return false; }
+    void Poll() {}
+    int Receive(uint8_t*) { return 0; }
+    uint32_t sends = 0U;
+  } busy_radio;
+  RadioPort<AlwaysBusyRadio> busy_port(busy_radio);
+  const uint8_t pkt[4] = {1, 2, 3, 4};
+  busy_port.Transmit(pkt, sizeof(pkt));
+  CHECK(busy_radio.sends > 1U && busy_radio.sends <= 200U);
+}
+
+// 简化交互验证：纯远端无损空槽回退 + 重连 USB 还原 + 对称 3s/6s 按键状态机与跨代次失效。
+TEST(radio_multi_peer_pure_remote_fallback_and_symmetric_button)
+{
+  VirtualClock::StartBeforeWrap(VirtualClock::kLeadUs);
+  Air air;
+  RssiFakeRadio r_dut(air);
+  FakeRadio r_pc(air);
+  FakeExec e_dut, e_pc;
+  MemPeerStore store_dut;
+  FakeStore store_pc;
+
+  const uint8_t uid_dut[kUidSize] = {0x10, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0};
+  const uint8_t uid_pc[kUidSize] = {0x20, 0x24, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1};
+  const uint32_t lid = LinkId(uid_dut, uid_pc);
+
+  MultiLink dut(r_dut, e_dut, store_dut, uid_dut);
+  LegacyLink pc(r_pc, e_pc, store_pc, uid_pc);
+  r_pc.on_poll = [&]() { (void)dut.Service(); };
+
+  // 持久 active_slot 为空槽 2，但槽 1 有效（配对给 pc）。
+  PeerTableData table{};
+  table.active_slot = 2U;
+  table.slots[1].valid = 1U;
+  table.slots[1].link_id = lid;
+  std::memcpy(table.slots[1].peer_uid, uid_pc, kUidSize);
+  Settings s_dut{};
+  dut.BeginWithPeers(s_dut, table, store_dut, false);
+
+  Settings s_pc{};
+  s_pc.paired = 1U;
+  s_pc.link_id = lid;
+  std::memcpy(s_pc.peer_uid, uid_dut, kUidSize);
+  pc.Begin(s_pc, false);
+
+  // 插着电脑 USB 且停在空槽 2：不开启无线，pc 连不上 dut。
+  CHECK(!dut.ReadStatusSnapshot().pure_remote_mode);
+  CHECK(!dut.ReadStatusSnapshot().effective_valid);
+  CHECK(!dut.Running());
+
+  // 拔掉 USB 进入纯远端模式：临时使用 Slot 1 收包，但不改变持久 active_slot (仍为 2)、
+  // 不写 NVS；pc 可成功无线访问！
+  const uint32_t saves_before = store_dut.peer_saves;
+  dut.SetUsbHostAttached(false);
+  CHECK(dut.ReadStatusSnapshot().pure_remote_mode);
+  CHECK(dut.ReadStatusSnapshot().effective_valid);
+  CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 2U);
+  CHECK_EQ(store_dut.peer_saves, saves_before);
+  CHECK(dut.Running());
+
+  r_pc.noise = QuietAt(140);
+  const auto cmd_conn = Command(Byte(DapCmd::CONNECT), 2);
+  CHECK(e_pc.Usb(cmd_conn) == Expected(cmd_conn));
+  CHECK(dut.RemoteActive());
+  (void)e_pc.Usb(Command(Byte(DapCmd::DISCONNECT), 1));
+  (void)dut.Service();
+
+  // 纯远端短按应被忽略（不会切走）。
+  dut.OnButtonEvent(ButtonEventKind::kPress);
+  dut.OnButtonEvent(ButtonEventKind::kRelease, 200U);
+  CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 2U);
+
+  // 重插电脑 USB：恢复持久空槽 2，关闭无线；且持久状态依旧不变。
+  dut.SetUsbHostAttached(true);
+  CHECK(!dut.ReadStatusSnapshot().pure_remote_mode);
+  CHECK(!dut.ReadStatusSnapshot().effective_valid);
+  CHECK_EQ(dut.ReadStatusSnapshot().active_slot, 2U);
+  CHECK(!dut.Running());
+
+  // 对称 3s/6s 手势：在空槽 2 按到 3s 仅进 kReadyToPair（不开跑），6s 取消并给空槽反馈。
+  dut.OnButtonEvent(ButtonEventKind::kPress);
+  dut.OnButtonEvent(ButtonEventKind::kHold3s);
+  CHECK(dut.ReadStatusSnapshot().gesture_stage == ButtonGestureStage::kReadyToPair);
+  CHECK(!dut.PairingActive());
+  const uint32_t seq0 = dut.ReadStatusSnapshot().clear_feedback_seq;
+  dut.OnButtonEvent(ButtonEventKind::kHold6s);
+  CHECK(dut.ReadStatusSnapshot().gesture_stage == ButtonGestureStage::kConsumed6s);
+  CHECK_EQ(dut.ReadStatusSnapshot().clear_feedback_seq, seq0 + 1U);
+  CHECK(!dut.ReadStatusSnapshot().clear_feedback_cleared);
+  dut.OnButtonEvent(ButtonEventKind::kRelease, 6200U);
+  CHECK(!dut.PairingActive());
+
+  // 切到有效 Slot 1：若按住途中外部 CLI 切槽，旧手势作废不会误清。
+  std::vector<uint8_t> ans;
+  CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 1U}, &ans), Status::kOk);
+  dut.OnButtonEvent(ButtonEventKind::kPress);
+  CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 0U}, &ans), Status::kOk);
+  dut.OnButtonEvent(ButtonEventKind::kHold6s);
+  dut.OnButtonEvent(ButtonEventKind::kRelease, 6200U);
+  CHECK_EQ(dut.ReadStatusSnapshot().valid_mask, uint8_t(1U << 1));
+
+  // 在有效 Slot 1 按满 6s：清除 Slot 1 绑定且给出 cleared=true 反馈。
+  CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 1U}, &ans), Status::kOk);
+  const uint32_t seq1 = dut.ReadStatusSnapshot().clear_feedback_seq;
+  dut.OnButtonEvent(ButtonEventKind::kPress);
+  dut.OnButtonEvent(ButtonEventKind::kHold3s);
+  CHECK(dut.ReadStatusSnapshot().gesture_stage == ButtonGestureStage::kReadyToPair);
+  dut.OnButtonEvent(ButtonEventKind::kHold6s);
+  CHECK_EQ(dut.ReadStatusSnapshot().clear_feedback_seq, seq1 + 1U);
+  CHECK(dut.ReadStatusSnapshot().clear_feedback_cleared);
+  CHECK_EQ(dut.ReadStatusSnapshot().valid_mask, 0U);
+  dut.OnButtonEvent(ButtonEventKind::kRelease, 6200U);
+  CHECK(!dut.PairingActive());
+
+  // 在有效槽或空槽 3s..6s 松手均对称进入配对（这里用空槽 0 与另一个未配对板配对）。
+  CHECK_EQ(MultiControl(dut, {Op::kSelectSlot, 0U}, &ans), Status::kOk);
+  dut.OnButtonEvent(ButtonEventKind::kPress);
+  dut.OnButtonEvent(ButtonEventKind::kHold3s);
+  dut.OnButtonEvent(ButtonEventKind::kRelease, 3500U);
+  (void)dut.Service();
+  CHECK(dut.PairingActive());
 }
